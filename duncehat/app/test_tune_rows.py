@@ -77,6 +77,7 @@ page.resize(1400, 900)
 msgs, logs = [], []
 page.message.connect(msgs.append)
 page.logged.connect(logs.append)
+page.live.journaled.connect(lambda e: logs.append(e["label"]))   # undoable jobs: a journal entry instead
 L.start()
 page.show()
 live, grid = page.live, page.grid

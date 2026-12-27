@@ -10,14 +10,17 @@ duncehat.py - duncehatOS: the MPC500 on your desktop.
     python duncehat.py --seq-debug   print what the SEQ + TRACK watch sees (pointer, header changes, mutes)
     python duncehat.py --debug-port 8765   remote control for tests / Claude (debugserver.py, 127.0.0.1 only)
 
-Modes (Ctrl+1 … Ctrl+4, or the switch at the top):
+Modes (Ctrl+1 … Ctrl+5, or the switch at the top):
   MPC MODE     the front panel, every control clickable; it drives the real MPC (press H for keyboard stickers)
   SEQ + TRACK  the MPC's own sequence, LIVE: tracks, mutes, notes, playhead (seqtrack.py). The MPC is the boss.
                The LCD mirror and the most-used MPC keys sit in a strip at the top (like FL Studio 11's toolbar),
                so the sequence gets the whole width.
   SYNTH        knobs + keyboard for the Mono Synth add-on that runs on the MPC (synth.py; needs MONOSYN.WAV loaded)
-  HISTORY      every MPC action and every edit, full size (click an edit to jump back to it)
-  DAW          (--daw only, Ctrl+5) app-only patterns: grid editor, MIDI import/export, project files.
+  HISTORY      every MPC action and every edit, full size (click an edit to jump back to it; Ctrl+Z / Ctrl+Y in
+               every tab undo / redo the app's changes on the MPC too: model.LiveAction)
+  SAMPLE + PROG  open a WAV, chop it (hits / equal / beat grid), slices on pads, bounce a program + its samples
+               to the MPC's card over USB (sampleedit.py, chop.py, wavio.py, pgmfile.py)
+  DAW          (--daw only, Ctrl+6) app-only patterns: grid editor, MIDI import/export, project files.
                Parked on 2026-12-12 so it doesn't get in the way; comes back later as "DAW mode"
                (build in the app, bounce to the MPC over USB).
 """
@@ -30,22 +33,24 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from debugserver import DebugServer, debug_port_from_argv
 
-from PySide6.QtCore import Qt, QTimer, QStandardPaths, QRectF, QPointF
+from PySide6.QtCore import Qt, QTimer, QStandardPaths, QRectF, QPointF, QEvent, QObject
 from PySide6.QtGui import QKeySequence, QShortcut, QPainter, QColor, QPen, QAction, QActionGroup, QIcon, QPixmap
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
                                QStackedWidget, QSplitter, QToolButton, QMenu, QFileDialog, QMessageBox, QGridLayout,
-                               QFrame, QSizePolicy)
+                               QFrame, QSizePolicy, QLineEdit, QAbstractSpinBox, QTextEdit, QPlainTextEdit)
 
 from theme import C, qc, STYLESHEET, ui_font
 from link import Link, list_ports, nice
 from mpc_panel import MpcPanel
 from lcd import LcdWidget
-from model import Project
+from model import Project, LiveAction
 from grid import GridPage
 from history_panel import HistoryPanel
 from seqtrack import SeqTrackPage
 from synth import SynthPage
+from sampleedit import SamplePage
 from usb import UsbController, UsbButton
+import skins                                      # extra looks + workflows; Original = no change
 
 APP = "duncehatOS"
 
@@ -230,6 +235,7 @@ class MainWindow(QMainWindow):
         self.link = Link(demo=demo, led_debug=led_debug)
         self.link.allow_writes = live_writes
         self.link.seq_debug = "--seq-debug" in sys.argv
+        self.extra_pages = {}             # pages a skin added: stack index -> focus / message / remote (skins/)
 
         # --- top bar
         top = QWidget()
@@ -240,7 +246,7 @@ class MainWindow(QMainWindow):
         brand.setStyleSheet("font-size: 17px; font-weight: 900; font-style: italic; letter-spacing: 1px;")
         tl.addWidget(brand)
         tl.addSpacing(18)
-        self.switch = ModeSwitch(self.set_mode, ("MPC MODE", "SEQ + TRACK", "SYNTH", "HISTORY") + (("DAW",) if daw else ()))
+        self.switch = ModeSwitch(self.set_mode, ("MPC MODE", "SEQ + TRACK", "SYNTH", "HISTORY", "SAMPLE + PROG") + (("DAW",) if daw else ()))
         tl.addWidget(self.switch)
         tl.addSpacing(18)
         self.led = Led()
@@ -306,6 +312,10 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self.synthpage)
         self.stack.addWidget(hist_page)
 
+        # --- SAMPLE + PROG page: chop a sample, slices on pads, bounce a program to the card (sampleedit.py)
+        self.samplepage = SamplePage(self.link, self.usb)
+        self.stack.addWidget(self.samplepage)
+
         # --- DAW page (parked: only with --daw)
         self.gridpage = None
         self.sample = SampleView()
@@ -370,19 +380,31 @@ class MainWindow(QMainWindow):
         L.lcd_unknown.connect(lambda c: self.say(
             f"MPC screen: character code 0x{c:02X} is not known yet (shown as ?)"))
         L.state_changed.connect(self._bank_follow)
-        for w in (self.panel, self.seqpage, self.synthpage, self.gridpage, self.history):
+        for w in (self.panel, self.seqpage, self.synthpage, self.gridpage, self.history, self.samplepage):
             sig = getattr(w, "status_msg", None) or getattr(w, "message", None)
             if sig:
                 sig.connect(self.say)
         self.seqpage.logged.connect(lambda text: self.project.history.log(text, "mpc"))
+        # a change the app made on the MPC (LIVE EDIT), with its before / after bytes: undoable in HISTORY
+        self.seqpage.journaled.connect(
+            lambda entry: self.project.history.push(LiveAction(entry, self.seqpage.undo_run), already_done=True))
+        self.project.history.message.connect(self.say)
         self.usb.say.connect(self.say)
         self.usb.logged.connect(lambda text: self.project.history.log(text, "mpc"))
+        self.samplepage.logged.connect(lambda text: self.project.history.log(text, "mpc"))
 
         keys = [("Ctrl+1", lambda: self.set_mode(0)), ("Ctrl+2", lambda: self.set_mode(1)),
-                ("Ctrl+3", lambda: self.set_mode(2)), ("Ctrl+4", lambda: self.set_mode(3)), ("F11", self._fullscreen)]
+                ("Ctrl+3", lambda: self.set_mode(2)), ("Ctrl+4", lambda: self.set_mode(3)), ("Ctrl+5", lambda: self.set_mode(4)),
+                ("F11", self._fullscreen)]
+        # undo / redo in every tab. A focused text box keeps its own Ctrl+Z while you type in it: it asks for the key
+        # first (Qt's ShortcutOverride); should one not, _undo / _redo pass the key on to it
+        keys += [("Ctrl+Z", self._undo), ("Ctrl+Y", self._redo), ("Ctrl+Shift+Z", self._redo)]
+        self._eat_release = _CtrlKeyRelease(self.panel)
+        self.panel.installEventFilter(self._eat_release)
+        self._spin_keys = _SpinUndoKeys(self)              # BPM / bars / swing box: Ctrl+Z = MPC undo once it's set
+        QApplication.instance().installEventFilter(self._spin_keys)
         if daw:
-            keys += [("Ctrl+5", lambda: self.set_mode(4)), ("Ctrl+Z", self._undo), ("Ctrl+Y", self._redo),
-                     ("Ctrl+Shift+Z", self._redo)]
+            keys += [("Ctrl+6", lambda: self.set_mode(5))]
             QShortcut(QKeySequence("Space"), self.gridpage, activated=self.gridpage.toggle_play,
                       context=Qt.WidgetWithChildrenShortcut)
         for seq, fn in keys:
@@ -440,6 +462,8 @@ class MainWindow(QMainWindow):
         a.triggered.connect(lambda: (setattr(self.panel, "hints", not self.panel.hints), self.panel.update()))
         a = m.addAction("Re-read pad notes from the MPC")
         a.triggered.connect(self.link._read_note_map)
+        m.addSeparator()
+        m.addMenu(skins.skin_menu(self, m))          # Skin: Original (default) or one of the extra looks
         return m
 
     def _set_route(self, r):
@@ -474,15 +498,23 @@ class MainWindow(QMainWindow):
             return
         self.stack.setCurrentIndex(i)
         self.switch.set(i)
-        self.remote.setVisible(i in (1, 2, 3))        # MPC MODE has the whole panel already
+        extra = self.extra_pages.get(i)                  # a page a skin added (skins.add_page), else None
+        self.remote.setVisible(extra["remote"] if extra else i in (1, 2, 3, 4))   # MPC MODE has the whole panel
         self.stickers_act.setEnabled(i == 0)          # the stickers belong to MPC MODE's panel
         self.stickers_act.setText(self.STICKERS + ("" if i == 0 else "  ·  only in MPC MODE"))
-        (self.panel, self.seqpage.grid, self.synthpage, self.history.list, self.gridpage.grid if self.gridpage else None)[i].setFocus()
+        if extra:
+            extra["focus"].setFocus()
+            self.say(extra["message"])
+            return
+        (self.panel, self.seqpage.grid, self.synthpage, self.history.list, self.samplepage.wave,
+         self.gridpage.grid if self.gridpage else None)[i].setFocus()
         self.say(("MPC MODE · click anything · press H for keyboard stickers",
                   "SEQ + TRACK · the MPC's sequence, live · click a track to highlight it, a note to see what it is"
                   + ("" if self.link.allow_writes else " · read-only"),
                   "SYNTH · the Mono Synth on the MPC · turn the knobs, play the keys (Z S X … / Q 2 W …)",
                   "HISTORY · everything you did on the MPC and in the app · click an edit (✎) to jump back to it",
+                  "SAMPLE + PROG · open a WAV, chop it, the slices go on pads · BOUNCE TO MPC = program + samples "
+                  "on the card",
                   "DAW (parked) · grid: click to add, drag to move, right-click to delete, Ctrl+wheel to zoom")[i])
 
     def _bank_follow(self):
@@ -512,13 +544,29 @@ class MainWindow(QMainWindow):
         self.last.setText(label)
         self.project.history.log(label, "mpc")
 
+    @staticmethod
+    def _text_box(redo=False):
+        """The focused text box (line edit, spin box...), or None. A spin box only while it has typing of its own
+        to undo (redo): once its value is set (Enter, arrows, wheel) Ctrl+Z is the MPC's undo (_SpinUndoKeys)."""
+        w = QApplication.focusWidget()
+        if isinstance(w, QAbstractSpinBox):
+            w = w.findChild(QLineEdit)
+            return w if w is not None and (w.isRedoAvailable() if redo else w.isUndoAvailable()) else None
+        return w if isinstance(w, (QLineEdit, QTextEdit, QPlainTextEdit)) else None
+
     def _undo(self):
-        lbl = self.project.history.undo()
-        self.say(f"Undo: {lbl}" if lbl else "Nothing to undo")
+        box = self._text_box()
+        if box:
+            box.undo()                     # (normally the box takes Ctrl+Z itself: ShortcutOverride)
+            return
+        self.project.history.undo()        # what happened (or why not) comes through history.message
 
     def _redo(self):
-        lbl = self.project.history.redo()
-        self.say(f"Redo: {lbl}" if lbl else "Nothing to redo")
+        box = self._text_box(redo=True)
+        if box:
+            box.redo()
+            return
+        self.project.history.redo()
 
     def _fullscreen(self):
         self.showNormal() if self.isFullScreen() else self.showFullScreen()
@@ -605,7 +653,8 @@ class MainWindow(QMainWindow):
             "• Follows the sequence selected on the MPC: another sequence, new notes, mutes, the playhead. "
             "↻ Read again after step edits on the MPC (the app doesn't see those).",
             "• LIVE EDIT off = the app only watches. On = changes go straight into the MPC's memory (not the card: "
-            "SAVE on the MPC to keep them). No Ctrl+Z for these. While the MPC records the app sends nothing.",
+            "SAVE on the MPC to keep them). Ctrl+Z undoes them, Ctrl+Y redoes. While the MPC records the app sends "
+            "nothing.",
             "• Top bar: click the name = rename; bars / BPM = length and tempo; Grid + swing follow the MPC's Timing "
             "Correct (LIVE EDIT: set it); Quantize (Q); Fold = only pads with notes; ⇔ ⇕ or Ctrl / Alt + wheel = "
             "zoom; SEQS / PADS show or hide those panels.",
@@ -632,21 +681,76 @@ class MainWindow(QMainWindow):
             "• Sequence it with an MPC track of type MIDI on the synth's channel. Not together with Master FX.",
             "",
             "HISTORY",
-            "• Every MPC action and every edit, in its own tab. Untick 'MPC actions' to see only your edits.",
+            "• Every MPC action and every edit. Click a change (✎) = back to right after it; ⚠ = only half undone.",
+            "",
+            "SAMPLE + PROG",
+            "• Open / drop a WAV, Chop (Hits, Equal, Beat grid); drag a cut = move, double-click = add, right-click = "
+            "remove. Slices go on the pads (Z X C … play them on the PC).",
+            "• BOUNCE TO MPC: the WAVs + a .PGM to the card (and Documents/duncehatOS/bounces). On the MPC: LOAD → "
+            "Program → the folder → the .PGM → DO IT.",
             "",
             "DAW: parked (start with --daw to see it).",
             "",
-            "Ctrl+1 … Ctrl+4 switch modes (Ctrl+5 = DAW with --daw) · F11 full screen"))
+            "Ctrl+1 … Ctrl+5 switch modes (Ctrl+6 = DAW with --daw) · F11 full screen"))
 
     def closeEvent(self, e):
         if self.gridpage:
             self.gridpage.set_playing(False)
         self._autosave()
         self.synthpage.shutdown()
+        self.samplepage.shutdown()
         self.seqpage.shutdown()                    # piano roll: put a retuned pad back before the link stops
         self.link.all_notes_off()
         self.link.stop()
         super().closeEvent(e)
+
+
+class _CtrlKeyRelease(QObject):
+    """MPC MODE's panel plays pad A01 on Z (mpc_panel.PADKEYS). Ctrl+Z goes to the undo shortcut, so the panel never
+    sees the press; this eats the matching release too (else it would send a 'pad up' to the MPC). Also when Ctrl
+    is let go first: a key whose press went to a shortcut has its next release eaten, whatever the modifiers."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.eaten = set()                 # keys pressed with Ctrl whose press the panel never got
+
+    def eventFilter(self, obj, e):
+        t = e.type()
+        if t in (QEvent.ShortcutOverride, QEvent.KeyPress, QEvent.KeyRelease) and e.isAutoRepeat():
+            return False
+        k = e.key() if t in (QEvent.ShortcutOverride, QEvent.KeyPress, QEvent.KeyRelease) else None
+        if t == QEvent.ShortcutOverride and e.modifiers() & Qt.ControlModifier and k in obj.PADKEYS:
+            self.eaten.add(k)              # (if the panel gets the press after all, KeyPress below takes it back)
+        elif t == QEvent.KeyPress:
+            self.eaten.discard(k)
+        elif t == QEvent.KeyRelease:
+            if k in self.eaten:
+                self.eaten.discard(k)
+                return True
+            if (e.modifiers() & Qt.ControlModifier and k in obj.PADKEYS
+                    and ("pad", obj.PADKEYS[k]) not in obj.held):
+                return True
+        return False
+
+
+class _SpinUndoKeys(QObject):
+    """A spin box (BPM, bars, swing) keeps the focus after you set it, and its text box takes Ctrl+Z / Ctrl+Y for
+    itself (Qt's ShortcutOverride) even when it has nothing to undo: the undo of the tempo you just set did
+    nothing. While a spin box of this window has no typing of its own to undo or redo, this lets the key through to
+    the window's undo / redo (Claude 2026-12-23). While you type in it, Ctrl+Z still undoes your typing."""
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+
+    def eventFilter(self, obj, e):
+        if (e.type() == QEvent.ShortcutOverride and isinstance(obj, QAbstractSpinBox) and obj.window() is self.win
+                and e.modifiers() & Qt.ControlModifier and e.key() in (Qt.Key_Z, Qt.Key_Y)):
+            box = obj.findChild(QLineEdit)
+            redo = e.key() == Qt.Key_Y or bool(e.modifiers() & Qt.ShiftModifier)
+            if box is not None and not (box.isRedoAvailable() if redo else box.isUndoAvailable()):
+                return True                # not accepted: the window's Ctrl+Z / Ctrl+Y shortcut runs
+        return False
 
 
 def remember_view(page):
@@ -677,10 +781,12 @@ def remember_view(page):
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName(APP)
-    app.setStyleSheet(STYLESHEET)
+    skin = skins.pick(sys.argv)                   # None = Original; --skin NAME tries one without saving it
+    skins.apply(app, skin, STYLESHEET)            # a skin's colours go in before any widget is built
     win = MainWindow(demo="--demo" in sys.argv, led_debug="--led-debug" in sys.argv, daw="--daw" in sys.argv,
                      live_writes="--live-writes" in sys.argv)
     remember_view(win.seqpage)
+    skins.build(skin, win)                        # a skin's own pages / layout, on top of the normal window
     win.show()
     port = debug_port_from_argv(sys.argv)
     if port:                                      # off unless asked: lets duncehat_mcp.py drive the app

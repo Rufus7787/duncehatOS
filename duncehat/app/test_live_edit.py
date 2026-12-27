@@ -59,6 +59,10 @@ class SpyTransport(_orig_vt):
 LK.VirtualTransport = SpyTransport
 
 from seqtrack import SeqTrackPage            # noqa: E402  (after the spy, so the page's link uses it)
+import seqtrack                                # noqa: E402
+seqtrack.FOLLOW_HOLD_S = 0.0                   # these checks move the MPC's track right after grid edits and
+                                               # expect the app to follow: the edit pause has its own check
+                                               # (test_tracklist.py 8)
 
 
 def wait(cond, secs=10.0, what=""):
@@ -85,6 +89,7 @@ page.resize(1400, 800)
 msgs, logs = [], []
 page.message.connect(msgs.append)
 page.logged.connect(logs.append)
+page.live.journaled.connect(lambda e: logs.append(e["label"]))   # undoable jobs: a journal entry instead
 L.start()
 page.show()
 live, grid = page.live, page.grid
@@ -122,7 +127,8 @@ def ev_bytes(b, idx):
 
 
 # The page starts focused on the MPC's current track (track 1 here): un-focus so the lane shows every track.
-assert grid.focus_track == mpc.track == 1, grid.focus_track
+wait(lambda: grid.focus_track == mpc.track == 1, 5, "starts on the MPC's track")   # (its number can come in
+                                                     # after the sequence: v19 reads are that fast)
 page._focus(None)
 
 # pick the long note on track 4: alone at its tick (no other note within the lane's tolerance)
@@ -534,14 +540,18 @@ listed = sorted(page.rows)
 target = next(t for t in listed if t != L.mpc_track)
 mpc.track = target                                    # like turning the DATA wheel on the MAIN screen's track field
 wait(lambda: L.mpc_track == target and grid.focus_track == target, 5, "app follows the MPC's track")
-assert page.rows[target].num_lbl.toolTip() and not any(page.rows[t].num_lbl.toolTip() for t in listed if t != target)
+def on_mpc(t):                                        # the yellow badge's tooltip (a muted row has "muted")
+    return "MPC is on this track" in page.rows[t].num_lbl.toolTip()
+
+
+assert on_mpc(target) and not any(on_mpc(t) for t in listed if t != target)
 empty = next(t for t in range(1, 49) if t not in page.rows)
 page.GHOST_KEEP = 60                                  # the MPC only passes it here (staying on one: test_tracklist.py)
 mpc.track = empty
 wait(lambda: L.mpc_track == empty and empty in page.rows and grid.focus_track == empty, 5,
      "MPC's empty track listed (ghost)")
-assert page.rows[empty].num_lbl.toolTip() and page.rows[empty].cnt.text() == "0"
-assert not any(page.rows[t].num_lbl.toolTip() for t in listed)
+assert on_mpc(empty) and page.rows[empty].cnt.text() == "0"
+assert not any(on_mpc(t) for t in listed)
 mpc.track = 0                                         # not a real track number: ignored
 settle(1.2)
 assert L.mpc_track == empty and empty in page.rows
@@ -569,7 +579,7 @@ msgs.clear()
 click_row(goal)
 wait(lambda: not page.sel.busy and any("selected" in m for m in msgs), 8, "select on the MPC")
 assert mpc.page == "TRACK" and mpc.track == goal and L.mpc_track == goal, (mpc.page, mpc.track, L.mpc_track)
-assert page.rows[goal].num_lbl.toolTip() and grid.focus_track == goal
+assert on_mpc(goal) and grid.focus_track == goal
 print(f"ok  click track {goal:02d}: MPC pressed [TRACK], wheel {listed[0]:02d} -> {goal:02d}, read back, badge moved")
 
 # cursor on the Pgm field: the wheel must not be touched at all

@@ -106,7 +106,7 @@ class Request:
 # MIDI Screen v18 reads that may overlap: the next one goes out while the MPC still sends the reply to the one before,
 # so the MPC -> PC line never sits idle between replies (MIDI Screen answers one at a time, in order: it takes the
 # next request as soon as the last reply is in its MIDI OUT queue). Only reads: a lost reply is simply asked again.
-PIPE_KINDS = ("peek7", "hash")
+PIPE_KINDS = ("peek7", "hash", "dump")
 
 
 class LinkWorker(QThread):
@@ -230,6 +230,8 @@ class LinkWorker(QThread):
             body = P.encode_peek7(r.rid, *r.args)
         elif r.kind == "hash":
             body = P.encode_hash(r.rid, *r.args)
+        elif r.kind == "dump":
+            body = P.encode_dump(r.rid, *r.args)
         elif r.kind == "poke":
             body = P.encode_poke(r.rid, *r.args)
         elif r.kind == "caps":
@@ -537,8 +539,10 @@ class Link(QObject):
 
     def _poll_leds(self):
         w = self.worker
-        if not (w and self.connected) or w.pending or w.reqs:
-            return                             # never delay the user's own presses
+        if not (w and self.connected) or w.reqs or (w.pending and w.pending.kind not in PIPE_KINDS):
+            return                             # never delay the user's own presses (or a write in flight)
+        # (reads in flight are fine: the poll goes after them. A full read and the background prefetch keep reads
+        #  in flight all the time: waiting for an empty line would starve the poll, and with it PLAY / REC.)
         if self._quiet:
             if (not self._resync and not self._lcd_checked and self._lcd_at
                     and time.time() - self._lcd_at > self.LCD_STILL):
@@ -668,6 +672,14 @@ class Link(QObject):
             self._req("peek7", (addr, min(n, P.PEEK7_MAX)), tag, tries=2, timeout=0.6)
         else:
             self._req("peek", (addr, n), tag, tries=2, timeout=0.6)
+
+    def dumps(self):
+        """MIDI Screen v19 on the MPC: SEQ_DUMP (events as byte differences)."""
+        return (self.version or 0) >= P.DUMP_VERSION
+
+    def dump(self, addr, count, first, tag):
+        """MIDI Screen v19 SEQ_DUMP: reply dict {"status", "n", "stream"} (P.dump_decode). Only when dumps()."""
+        self._req("dump", (addr, count, first), tag, tries=2, timeout=0.8)
 
     def hash(self, addr, length, tag):
         """MIDI Screen v18 HASH: reply dict {"status", "hash"} (P.fnv_hash of those bytes). Only when fast_reads()."""

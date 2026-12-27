@@ -1,5 +1,6 @@
 """
-test_fastread.py - MIDI Screen v18 fast reads (PEEK7 + HASH) and the sequence cache, against the VIRTUAL MPC.
+test_fastread.py - MIDI Screen v18 / v19 fast reads (PEEK7, HASH, SEQ_DUMP), the sequence cache and the background
+prefetch, against the VIRTUAL MPC.
 
     python test_fastread.py
 
@@ -11,6 +12,10 @@ Checks:
     5. the disk cache: a new SeqCache on the same folder (= the app started again) still skips the reading
     6. a wrong cache (other autoload, same number + name) is never used: the hashes differ, everything is read
     7. an older MIDI Screen (no HASH) with a filled cache: the cache can't be checked, so everything is read
+    8. v19 SEQ_DUMP: same sequence as v14 / v18 with far fewer bytes on the cable; v18 alone (no SEQ_DUMP) still
+       uses the cache
+    9. prefetch: the other sequences go into the cache by themselves; switching to one = hashes only; a real read
+       in between pushes the prefetch aside (and it finishes afterwards); recording stops it at once
 """
 import os
 import struct
@@ -64,7 +69,8 @@ L = LK.Link(demo=True)
 L.start()
 wait(lambda: made and L.version, 5, "link up")
 mpc = made[0]
-check(L.version == P.FAST_VERSION and L.fast_reads() and L.peek_max == 63, f"virtual MPC answers v{L.version}, peek_max 63")
+check(L.version == P.DUMP_VERSION and L.fast_reads() and L.dumps() and L.peek_max == 63,
+      f"virtual MPC answers v{L.version}, peek_max 63, SEQ_DUMP")
 
 
 def big_block(n_notes, seed=0):
@@ -101,22 +107,28 @@ def same(a, b):
             and a["ticks"] == b["ticks"] and a["head_raw"] == b["head_raw"])
 
 
-# 1. old path vs v18
+# 1. old path vs v18 vs v19: same sequence, bytes on the cable (replies)
 mpc.seq_blk = bytearray(big_block(600))
-L.version = 14                                               # the old way: PEEK 32, one at a time, no cache
-old_reader = S.SeqReader(L, cache=S.SeqCache())
-r_old, b_old, ov_old, _ = read(old_reader)
-L.version = P.FAST_VERSION
+wire = {}
+res = {}
+for ver in (14, P.FAST_VERSION, P.DUMP_VERSION):
+    L.version = ver                                          # 14 = the old way: PEEK 32, one at a time, no cache
+    w0 = mpc.reply_bytes
+    res[ver], _, ov, _ = read(S.SeqReader(L, cache=S.SeqCache()))
+    wire[ver] = (mpc.reply_bytes - w0, ov)
+check(same(res[14], res[18]) and same(res[14], res[19]) and len(res[19]["notes"]) == 600,
+      "1. v14 = v18 = v19 read (600 notes, 6 tracks)")
+check(wire[14][1] <= 1 and wire[18][1] > 10 and wire[19][1] > 10,
+      f"1. reads in flight at once: v14 {wire[14][1]} (a LED poll queued just before the switch may overlap), "
+      f"v18 {wire[18][1]}, v19 {wire[19][1]}")
+w14, w18, w19 = wire[14][0], wire[18][0], wire[19][0]
+check(w18 < 0.62 * w14 and w19 < 0.5 * w18,
+      f"1. reply bytes on the cable: v14 {w14} B, v18 {w18} B (x{w14 / w18:.2f}), v19 {w19} B (x{w14 / w19:.2f})")
 cache = S.SeqCache()
 rd = S.SeqReader(L, cache=cache)
 h0 = mpc.hashes
 r1, b1, ov1, _ = read(rd)
-check(same(r_old, r1) and len(r1["notes"]) == 600, f"1. v18 read = v14 read ({len(r1['notes'])} notes, 6 tracks)")
-check(ov_old <= 1 and ov1 > 10, f"1. reads in flight at once: v14 {ov_old} (a LED poll queued just before the switch may overlap), v18 {ov1}")
-check(mpc.hashes == h0, "1. first read: nothing to hash")
-w14 = (b_old + 31) // 32 * 70
-w18 = (b1 + 62) // 63 * 79
-check(w18 < 0.62 * w14, f"1. reply bytes on the wire ~{w18} B with v18 vs ~{w14} B with v14 (x{w14 / w18:.2f})")
+check(mpc.hashes == h0 and same(r1, res[19]), "1. first read into an empty cache: nothing to hash")
 
 # 2. same sequence again
 h0 = mpc.hashes
@@ -162,6 +174,60 @@ L.version = 14
 r8, b8, _, _ = read(S.SeqReader(L, cache=again))
 L.version = P.FAST_VERSION
 check(same(r8, truth) and b8 >= 16 * 701, f"7. v14 + filled cache: everything read ({b8} bytes), {len(r8['notes'])} notes")
+
+# 8. v18 alone (no SEQ_DUMP): PEEK7 + the cache
+L.version = P.FAST_VERSION
+c18 = S.SeqCache()
+read(S.SeqReader(L, cache=c18))
+h0 = mpc.hashes
+r9, b9, _, _ = read(S.SeqReader(L, cache=c18))
+check(same(r9, truth) and b9 <= 80 and mpc.hashes > h0, f"8. v18 only: PEEK7 read, then from the cache ({b9} bytes)")
+L.version = P.DUMP_VERSION
+
+# 9. prefetch: the demo's other sequences (virtual MPC arena) into the cache
+import seqlist                                                # noqa: E402
+mpc.seq_blk = bytearray(big_block(700))
+pcache = S.SeqCache()
+main = S.SeqReader(L, cache=pcache)
+read(main)                                                    # the open sequence (01)
+lst = seqlist.SeqList(L)
+ready = []
+lst.ready.connect(lambda: ready.append(1))
+lst.refresh()
+wait(lambda: ready, 10, "sequence list")
+others = [e for e in lst.entries.values() if e["addr"] != mpc.seq_addr and e["events"] > 0]
+pf = S.Prefetcher(L, main)
+pf.set_targets(list(lst.entries.values()), 1)
+check(len(pf.queue) == len(others) >= 2, f"9. prefetch queue: {[e['num'] for e in pf.queue]} (the open one is cached)")
+# a real read while the prefetch runs: the prefetch steps aside, finishes afterwards
+wait(lambda: pf.reader.busy, 5, "prefetch started")
+read(main)
+check(not pf.reader.busy or pf.cur is not None, "9. the real read went first (prefetch cancelled or waiting)")
+wait(lambda: not pf.queue and not pf.reader.busy, 20, "prefetch done")
+keys = [S.SeqCache.key(e["num"], e["name"]) for e in others]
+check(all(k in pcache.mem for k in keys), f"9. all {len(keys)} other sequences in the cache")
+n_other = others[0]["num"]
+mpc._select(n_other)
+b0, h0 = mpc.peek_bytes, mpc.hashes
+rs, bs, _, _ = read(main)
+fresh, _, _, _ = read(S.SeqReader(L, cache=S.SeqCache()))
+check(same(rs, fresh) and bs <= 80 and mpc.hashes > h0,
+      f"9. switch to {n_other:02d} (never opened): from the cache, {bs} bytes PEEKed, {mpc.hashes - h0} hashes")
+# recording: the prefetch never starts, and a read in flight stops
+mpc._select(1)
+pf2 = S.Prefetcher(L, S.SeqReader(L, cache=S.SeqCache()))
+pf2.set_targets(list(lst.entries.values()), 1)
+wait(lambda: pf2.reader.busy, 5, "prefetch 2 started")
+L.rec = mpc.rec = True                                       # (the LED poll would undo L.rec alone)
+wait(lambda: not pf2.reader.busy, 5, "stopped by recording")
+q = len(pf2.queue)
+settle_until = time.time() + 1.0
+while time.time() < settle_until:
+    app.processEvents()
+    time.sleep(0.01)
+check(not pf2.reader.busy and len(pf2.queue) == q, "9. recording: the prefetch read stopped, nothing new started")
+L.rec = mpc.rec = False
+pf2.stop()
 
 L.stop()
 print("ALL OK" if not fails else f"{len(fails)} FAILED")

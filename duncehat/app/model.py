@@ -4,9 +4,11 @@ model.py - the shared state and the history.
 Design rule (decided 2026-12-04): every change goes through here as an action object with do/undo.
 Undo, the history panel and (later) sync all come from that one list.
 
-History entries are of two kinds:
+History entries are of three kinds:
   edit  - a change in the app (grid notes, tempo...): undoable, click it in the history to jump back/forward
-  mpc   - something sent to / done on the MPC (button, pad, wheel): logged only, the MPC has no undo over MIDI
+  live  - a change the app made in the MPC's memory (SEQ + TRACK, LIVE EDIT): undoable too, but ASYNC: the undo
+          writes the old bytes back over MIDI, which takes round trips (LiveAction; the MPC's own undo isn't used)
+  mpc   - something sent to / done on the MPC (button, pad, wheel): logged only
 """
 import copy
 import itertools
@@ -146,34 +148,102 @@ class SetAttr(Action):
             self.signal.emit()
 
 
+class LiveAction(Action):
+    """A change the app made in the MPC's memory (SEQ + TRACK, LIVE EDIT). entry = LiveSeq's journal entry (label,
+    sequence, before / after bytes: CONTRACT.md), runner = SeqTrackPage.undo_run, which puts the bytes back (undo) or
+    writes them again (redo) over MIDI. That takes MIDI round trips, so this action has no do() / undo(): History
+    calls start() and waits for done(ok, text, changed)."""
+    kind = "live"
+
+    def __init__(self, entry, runner):
+        super().__init__(entry["label"])
+        self.entry, self.runner = entry, runner
+
+    def start(self, direction, done):
+        """direction "undo" / "redo". True = started: done is called exactly once (maybe right away, inside this
+        call). False = refused, nothing changed (the runner may call done(False, reason, False) first to say why)."""
+        return bool(self.runner(self.entry, direction, done))
+
+
+UNDOABLE = ("edit", "live")       # entry kinds that undo / redo / jump work on
+
+
 class Entry:
-    __slots__ = ("label", "kind", "time", "action", "applied", "who")
+    __slots__ = ("label", "kind", "time", "action", "applied", "who", "broken", "accepted")
 
     def __init__(self, label, kind, action=None, who="me", t=None):
         self.label, self.kind, self.action, self.who = label, kind, action, who
         self.time = t or time.time()
         self.applied = True
+        self.broken = False       # a live undo / redo failed half way: the MPC holds a mix, undo can't pass it
+        self.accepted = False     # a broken one the user accepted as it is (History.accept): only a log row now
+
+    @property
+    def undoable(self):
+        return self.kind in UNDOABLE and not self.accepted
 
 
 class History(QObject):
+    """The log + the undo list. Sync "edit" entries are undone / redone right away. "live" entries (LiveAction) run on
+    the MPC: undo() / redo() / jump() START them, `busy` is True until the runner says done, an entry only flips
+    (applied) when that went OK. One that failed after writing something is `broken` (⚠): a barrier, undo / redo stop
+    there (the MPC holds half of it; the user fixes that on the MPC)."""
     changed = Signal()
+    message = Signal(str)         # "Undo: …", "Redo: …", why not, what failed (for the status line)
 
     def __init__(self, limit=5000):
         super().__init__()
         self.entries = []
         self.limit = limit
         self.who = "me"
+        self.busy = False         # a live step is running on the MPC
+        self._plan = []           # steps still to do: [(Entry, "undo" / "redo"), ...] (jump = several)
+        self._goal = None         # what the plan is for: ("undo" / "redo" / "jump", label, number of steps)
+        self._token = None        # the running live step (its done() is ignored when it comes twice)
+        self._sync = None         # done() called while the runner was still starting (result kept here)
+        self._starting = None     # the token of the step whose start() is running
+        self._running = None      # the entry of the live step on the MPC now
+        self._first = None        # did the first step of the plan happen / start?
+        self._pushed = False      # something was pushed while a step ran
 
     # ---- undoable edits
     def push(self, action, already_done=False):
-        """Run an action (unless it already happened, e.g. a drag) and put it on the history."""
+        """Run an action (unless it already happened, e.g. a drag or a write on the MPC) and put it on the history."""
         # a new edit after some undos drops the undone (redo) edits, like every editor
-        self.entries = [e for e in self.entries if e.kind != "edit" or e.applied]
+        self._drop_redo()
+        if self.busy:             # (a change while an undo runs: the rest of a jump is off, see _finish)
+            self._pushed = True
+            self._plan = []
         if not already_done:
             action.do()
-        self.entries.append(Entry(action.label, "edit", action, self.who))
+        self.entries.append(Entry(action.label, action.kind, action, self.who))
         self._trim()
         self.changed.emit()
+
+    def _drop_redo(self):
+        # (a redo that is running on the MPC stays until it is done: _result drops it then if it didn't happen)
+        out = []
+        for e in self.entries:
+            if not e.undoable or e.applied or e is self._running:
+                out.append(e)
+            elif e.broken:                         # half of it IS on the MPC: leave a trace in the log
+                out.append(Entry(f"⚠ {e.label}: half redone, dropped", "info", None, e.who, e.time))
+        self.entries = out
+
+    def accept(self, index):
+        """A ⚠ entry (a live undo / redo that stopped half way): take the MPC as it is now. The entry is no longer
+        undoable (it stays as a greyed log row, "accepted half done"), so undo / redo / jump can reach the older
+        entries again. True = done."""
+        e = self.entries[index] if 0 <= index < len(self.entries) else None
+        if e is None or not e.broken:
+            return False
+        if self.busy:
+            self.message.emit("Busy with the last undo… (wait until the MPC has it)")
+            return False
+        e.broken, e.accepted = False, True
+        self.message.emit(f"'{e.label}' accepted as it is on the MPC now: undo goes past it")
+        self.changed.emit()
+        return True
 
     def log(self, label, kind="mpc"):
         """Informational entry (MPC button, pad, connection...). Repeats of the same thing within 1.5 s are merged."""
@@ -193,61 +263,199 @@ class History(QObject):
         if len(self.entries) > self.limit:
             self.entries = self.entries[-self.limit:]
 
+    def _next_undo(self):
+        return next((e for e in reversed(self.entries) if e.undoable and e.applied), None)
+
+    def _next_redo(self):
+        return next((e for e in self.entries if e.undoable and not e.applied), None)
+
     def can_undo(self):
-        return any(e.kind == "edit" and e.applied for e in self.entries)
+        e = self._next_undo()
+        return e is not None and not e.broken
 
     def can_redo(self):
-        return any(e.kind == "edit" and not e.applied for e in self.entries)
+        e = self._next_redo()
+        return e is not None and not e.broken
+
+    def last_applied(self):
+        """Index of the last applied undoable entry (the '◀ now' row), -1 = none."""
+        return max((i for i, e in enumerate(self.entries) if e.undoable and e.applied), default=-1)
 
     def undo(self):
-        for e in reversed(self.entries):
-            if e.kind == "edit" and e.applied:
-                e.action.undo()
-                e.applied = False
-                self.changed.emit()
-                return e.label
-        return None
+        """Undo the last applied edit. Returns its label (done, or started on the MPC) or None (nothing / refused:
+        `message` says why)."""
+        e = self._next_undo()
+        if self._refuse(e, "undo"):
+            return None
+        return e.label if self._start([(e, "undo")], ("undo", e.label, 1)) else None
 
     def redo(self):
-        for e in self.entries:
-            if e.kind == "edit" and not e.applied:
-                e.action.do()
-                e.applied = True
-                self.changed.emit()
-                return e.label
-        return None
+        e = self._next_redo()
+        if self._refuse(e, "redo"):
+            return None
+        return e.label if self._start([(e, "redo")], ("redo", e.label, 1)) else None
+
+    def _refuse(self, e, direction):
+        if self.busy:
+            self.message.emit("Busy with the last undo… (wait until the MPC has it)")
+            return True
+        if e is None:
+            self.message.emit(f"Nothing to {direction}")
+            return True
+        if e.broken:
+            self.message.emit(self._barrier(e))
+            return True
+        return False
+
+    @staticmethod
+    def _barrier(e):
+        return (f"⚠ '{e.label}' is only half {'undone' if e.applied else 'redone'} on the MPC: undo / redo can't go "
+                "past it (check what it changed on the MPC)")
 
     def jump(self, index):
-        """Make entry 'index' the last applied edit: undo everything after it, redo everything up to it."""
+        """Make entry 'index' the last applied edit: undo everything after it, redo everything up to it.
+        Live steps go one by one (each waits for the MPC), the first failure stops the rest."""
         if not (0 <= index < len(self.entries)):
             return
+        if self.busy:
+            self.message.emit("Busy with the last undo… (wait until the MPC has it)")
+            return
         target = self.entries[index]
-        if target.kind != "edit":
+        if not target.undoable:
             # jump to the edit state at that moment in time: the last edit at or before it
-            edits = [i for i in range(index + 1) if self.entries[i].kind == "edit"]
-            if not edits:
-                while self.undo():
-                    pass
-                return
-            index = edits[-1]
-        for i in range(len(self.entries) - 1, index, -1):
-            e = self.entries[i]
-            if e.kind == "edit" and e.applied:
-                e.action.undo()
-                e.applied = False
-        for i in range(0, index + 1):
-            e = self.entries[i]
-            if e.kind == "edit" and not e.applied:
-                e.action.do()
-                e.applied = True
+            edits = [i for i in range(index + 1) if self.entries[i].undoable]
+            index = edits[-1] if edits else -1
+        plan = [(e, "undo") for e in reversed(self.entries[index + 1:]) if e.undoable and e.applied]
+        plan += [(e, "redo") for e in self.entries[:index + 1] if e.undoable and not e.applied]
+        if not plan:
+            self.message.emit(f"Already there: {self.entries[index].label}" if index >= 0
+                              else "Already there: no changes before this row")
+            return
+        note = None
+        for k, (e, d) in enumerate(plan):          # a broken entry on the way: go as far as it, not past it
+            if e.broken:
+                note, plan = self._barrier(e), plan[:k]
+                break
+        if not plan:
+            self.message.emit(note)
+            return
+        label = self.entries[index].label if index >= 0 else "the start"
+        self._start(plan, ("jump", label, len(plan), note))
+
+    # ---- running the steps (sync edits right away, live ones wait for their runner)
+    def _start(self, plan, goal):
+        """Run the steps. True = the first one was done or started."""
+        self._plan, self._goal, self._pushed, self._first = list(plan), goal, False, None
+        self._run()
+        return bool(self._first)
+
+    def _run(self):
+        while self._plan:
+            e, d = self._plan.pop(0)
+            if e not in self.entries or e.applied != (d == "undo") or e.broken:
+                self._plan = []                    # the list changed under the plan: stop here
+                break
+            if e.kind == "edit":                   # app edit: right now
+                e.action.undo() if d == "undo" else e.action.do()
+                e.applied = d == "redo"
+                self._step_said(e, d)
+                continue
+            self._token = token = object()         # live: start it on the MPC
+            self._sync, self._starting, self._running = None, token, e
+            self.busy = True
+            self._say_start(e, d)
+            self.changed.emit()                    # (the panel greys its buttons while it runs)
+            try:
+                started = e.action.start(d, lambda ok, text="", changed=False, t=token, e=e, d=d:
+                                         self._done(t, e, d, ok, text, changed))
+            except Exception as ex:                # a bug in the runner must not leave the history busy for ever
+                started, self._sync = False, (False, f"error: {ex}", False)
+            self._starting = None
+            res, self._sync = self._sync, None
+            if not started:                        # refused: nothing changed
+                self._token, self._running, self.busy = None, None, False
+                self._first = False if self._first is None else self._first
+                self._plan = []
+                if res is not None and (res[0] or res[2]):
+                    self._result(e, d, *res)       # (it said done after all: believe what it did)
+                else:
+                    what = "Undo" if d == "undo" else "Redo"
+                    self.message.emit(f"{what} of '{e.label}' not done: {res[1] if res and res[1] else 'not possible now'}")
+                break
+            if self._first is None:
+                self._first = True
+            if res is not None:                    # done() came already, inside start()
+                if not self._result(e, d, *res):
+                    break
+                continue
+            return                                 # wait for done()
+        self._end()
+
+    def _done(self, token, e, d, ok, text, changed):
+        if token is not self._token:
+            return                                 # done() twice, or for a step that was given up
+        if self._starting is token:                # still inside start(): _run picks it up
+            self._sync = (bool(ok), text, bool(changed))
+            return
+        if self._result(e, d, bool(ok), text, bool(changed)):
+            self._run()
+        else:
+            self._end()
+
+    def _result(self, e, d, ok, text, changed):
+        """A live step finished. True = go on with the plan."""
+        self._token, self._running = None, None
+        self.busy = False
+        if ok:
+            e.applied = d == "redo"
+            if self._pushed:                       # a new edit came in meanwhile: an undone step is now a dropped redo
+                self._drop_redo()
+            self._step_said(e, d)
+            self.changed.emit()
+            return True
+        if changed:
+            e.broken = True
+        if self._pushed:
+            self._drop_redo()
+        self._plan = []
+        what = "Undo" if d == "undo" else "Redo"
+        tail = " · ⚠ half done on the MPC, undo stops there" if changed else " · nothing changed"
+        said = (text or "").lower()
+        if "nothing changed" in said or "part of it is done" in said or "check the mpc" in said:   # (runner said it)
+            tail = " · ⚠ undo stops there" if changed else ""
+        self.message.emit(f"{what} of '{e.label}' failed: {text or 'no reason given'}{tail}")
+        self.changed.emit()
+        return False
+
+    def _step_said(self, e, d):
+        if self._first is None:
+            self._first = True
+        kind, label, n, note = (self._goal + (None,))[:4]
+        if kind != "jump":
+            self.message.emit(f"{'Undo' if d == 'undo' else 'Redo'}: {e.label}")
+        elif self._pushed:                         # a new change came in: the rest of the jump was called off
+            self.message.emit(f"{'Undo' if d == 'undo' else 'Redo'}: {e.label} · the jump stopped there (a new "
+                              "change came in)")
+        elif not self._plan:                       # the last step of a jump
+            self.message.emit(note or f"Jumped to: {label}")
+
+    def _say_start(self, e, d):
+        n = self._goal[2]
+        step = f" ({n - len(self._plan)} of {n})" if n > 1 else ""
+        self.message.emit(f"{'Undo' if d == 'undo' else 'Redo'}: {e.label} · on the MPC{step}…")
+
+    def _end(self):
+        self._plan, self._token, self._running = [], None, None
+        self.busy = False
         self.changed.emit()
 
     def clear_log(self):
-        self.entries = [e for e in self.entries if e.kind == "edit"]
+        self.entries = [e for e in self.entries if e.kind in UNDOABLE]      # (accepted ⚠ rows stay too)
         self.changed.emit()
 
     def to_json(self):
-        return [{"label": e.label, "kind": e.kind, "time": e.time, "who": e.who, "applied": e.applied}
+        return [dict({"label": e.label, "kind": e.kind, "time": e.time, "who": e.who, "applied": e.applied},
+                     **({"broken": True} if e.broken else {}), **({"accepted": True} if e.accepted else {}))
                 for e in self.entries]
 
 

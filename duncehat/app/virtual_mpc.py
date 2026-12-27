@@ -170,7 +170,8 @@ class VirtualMPC:
         self.seq_dummy = False           # True = the MPC is on an unused number (pointer on the OS's empty template)
         self.usb_on = False                      # USB_OP (v16): LOAD page Type = USB
         self.ls_mode = 0                         # LOAD page function 0 Load .. 3 USB
-        self.ms_version = P.FAST_VERSION         # MIDI Screen version it answers to PING (tests set 14 for the old path)
+        self.ms_version = P.DUMP_VERSION         # MIDI Screen version it answers to PING (tests set 14 for the old path)
+        self.reply_bytes = 0                     # bytes of PEEK / PEEK7 / HASH / SEQ_DUMP replies (as on the cable)
         self.hashes = 0                          # HASH requests answered (tests: the cache checks instead of reading)
         self.peek_bytes = 0                      # bytes sent back by PEEK / PEEK7 (tests: how much was read)
         self.solo_switch = 0             # P.SOLO_SWITCH: the OS sets it when TRACK MUTE opens in SOLO mode, clears it
@@ -474,6 +475,18 @@ class VirtualMPC:
                     data = [int(x) & 0xFF for x in self.peek(P.num7(body, 3, 5), body[8])][:body[8]]
                     self.peek_bytes += len(data)
                     b = [P.OPEN500, P.PEEK7_R, rid, len(data)] + P.pack7(data)
+                self.reply_bytes += len(b) + 3
+                self.sysex(b + [P.chk(b, 1, len(b))])
+            elif cmd == P.SEQ_DUMP and self.ms_version >= P.DUMP_VERSION:
+                addr, cnt, first = P.num7(body, 3, 5), P.num7(body, 8, 2), bool(body[10] & 1) if len(body) > 10 else 0
+                lo = addr if first else addr - 16
+                ok = (len(body) == 12 and P.chk(body, 1, 11) == body[11] and cnt > 0 and not addr & 3
+                      and lo >> 27 == 0x11 and (addr + 16 * cnt - 1) >> 27 == 0x11)
+                n, stream = P.dump_encode(lambda a, k: bytes(int(x) & 0xFF for x in self.peek(a, k)), addr, cnt,
+                                          first) if ok else (0, b"")
+                self.peek_bytes += 16 * n
+                b = [P.OPEN500, P.SEQ_DUMP_R, rid, 0 if ok else P.NOTE_BAD, n] + P.pack7(list(stream))
+                self.reply_bytes += len(b) + 3
                 self.sysex(b + [P.chk(b, 1, len(b))])
             elif cmd == P.HASH and self.ms_version >= P.FAST_VERSION:
                 addr, ln = P.num7(body, 3, 5), P.num7(body, 8, 2)
@@ -482,6 +495,7 @@ class VirtualMPC:
                 h = P.fnv_hash(bytes(int(x) & 0xFF for x in self.peek(addr, ln))) if ok else 0
                 self.hashes += ok
                 b = [P.OPEN500, P.HASH_R, rid, 0 if ok else P.NOTE_BAD] + P.enc7(h, 5)
+                self.reply_bytes += len(b) + 3
                 self.sysex(b + [P.chk(b, 1, len(b))])
             elif cmd == P.PEEK:
                 addr, n = P.num7(body, 3, 5), body[8]
@@ -490,6 +504,7 @@ class VirtualMPC:
                 b = [P.OPEN500, P.PEEK_R, rid, len(data)]
                 for v in data:
                     b += [v >> 4, v & 15]
+                self.reply_bytes += len(b) + 2
                 self.sysex(b)
         # MIDI notes from the app play the sound only; the screen is driven by the pad event
 

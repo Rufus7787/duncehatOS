@@ -105,7 +105,10 @@ def ui_font(size=12, bold=False):
     return f
 
 
-STYLESHEET = f"""
+def make_stylesheet():
+    """The app-wide Qt stylesheet, built from C. A skin (skins/) changes C first and calls this again;
+    the Original look is the same string as always."""
+    return f"""
 QWidget {{ background: {C['bg']}; color: {C['text']}; font-family: 'Segoe UI', 'Arial'; font-size: 12px; }}
 QToolTip {{ background: {C['chrome_hi']}; color: {C['text']}; border: 1px solid {C['line']}; padding: 4px; }}
 QPushButton, QToolButton {{ background: {C['chrome_hi']}; border: 1px solid {C['line']}; border-radius: 4px;
@@ -127,3 +130,6 @@ QScrollBar::handle {{ background: {C['line']}; border-radius: 4px; }}
 QSplitter::handle {{ background: {C['line']}; }}
 QLabel#h {{ color: {C['text_dim']}; font-weight: bold; letter-spacing: 1px; font-size: 11px; }}
 """
+
+
+STYLESHEET = make_stylesheet()

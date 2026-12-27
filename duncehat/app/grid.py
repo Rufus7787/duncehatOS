@@ -166,6 +166,7 @@ class GridView(QWidget):
         self.hover_arrow = None        # pad whose ▸ / ▾ button the mouse is on
         self._lay = None               # cached row layout (see _layout)
         self.hide_muted = False        # SEQ + TRACK "hide muted": notes of muted MPC tracks not drawn
+        self.keep_muted = set()        # ... except these tracks (muted while hide muted was on: they stay, greyed)
         self.fold = False              # Fold (Ableton style): pads without notes get no row (see fold_hidden)
         self._last_h = None            # content height at the last paint (fold / focus changes: scrollbar follows)
         self.vel_hint = "drag bars up/down\n(selected notes first)"
@@ -228,7 +229,7 @@ class GridView(QWidget):
                 self._lay = {"key": key, "top": top, "rows": {self.roll: rows}}
             return self._lay
         key = (id(self.pat), len(self.pat.notes), tuple(sorted(self.unfolded)), self.row_h,
-               self.fold, self.focus_track, self.hide_muted)
+               self.fold, self.focus_track, self.hide_muted, frozenset(self.keep_muted))
         if self._lay is None or self._lay["key"] != key:
             top, y, rows = [], 0, {}
             hidden = self.fold_hidden()
@@ -442,7 +443,9 @@ class GridView(QWidget):
         notes = self.pat.sorted()
         if self.roll is not None:                       # piano roll: this pad, the highlighted track
             notes = [n for n in notes if n.pad == self.roll and (self.focus_track is None or n.track == self.focus_track)]
-        return [n for n in notes if not self.pat.is_muted(n)] if self.hide_muted else notes
+        if not self.hide_muted:
+            return notes
+        return [n for n in notes if n.track in self.keep_muted or not self.pat.is_muted(n)]
 
     def lane_scope(self, n):
         """Is note n one of the velocity lane's own bars? Here: all of them. (SEQ + TRACK narrows it down.)"""

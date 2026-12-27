@@ -30,6 +30,7 @@
 #     22 TRACK_OP (v15, duncehat): mute / solo a track, the MPC's solo switch, page redraw (see the v15 block below)
 #     24 USB_OP (v16, duncehat): LOAD page USB mode on / off without pulling the cable (see the v16 block below)
 #     28 PEEK7 / 2A HASH (v18, duncehat): fast reads (packed7, up to 63 B) + a hash of a memory range (see fast_subs)
+#     2C SEQ_DUMP (v19, duncehat): sequence events, each sent as only the bytes that differ from the event before
 #   Una risposta alla volta (il Mac aspetta prima di mandare la richiesta dopo); parte appena c'e' posto nella coda TX.
 # Display: copia dell'OS LCD_OBJ+0x28 (32 byte: codici CGRAM 0..7, ASCII, >= 0x80 -> 0x7F).
 import sys, os, struct
@@ -67,7 +68,7 @@ MBSEQ, CPART, CACT, CN, CHOPF = [pg.alloc_slot() for _ in range(5)]   # tagli: s
 pg.defaults[MBSEQ] = -1
 LASTCUR, PSEQ = pg.alloc_slot(), pg.alloc_slot(default=-1)   # cursore mandato, contatore ascolto mandato
 RXQ, RXQ_END, RXWR = 0x8848CBF8, 0x8848CC77, 0x881C067C
-VER = 18                  # v18: PEEK7 (packed7 PEEK, 63 B) + HASH (FNV-1a of a range) for fast app loads.  v17: USB_OP writes the USB control register like JJOS (2nd connect works). v16: USB_OP (USB mode on / off without a cable pull).  v15: TRACK_OP (mute / solo / solo switch / redraw with the OS's own routines).  v13 (duncehat fork): NOTE_ADD / NOTE_DEL / NOTE_MOVE, see note_subs (v12: TX copy in pieces)
+VER = 19                  # v19: SEQ_DUMP (events as byte differences, ~2.4x fewer bytes than PEEK7).  v18: PEEK7 (packed7 PEEK, 63 B) + HASH (FNV-1a of a range) for fast app loads.  v17: USB_OP writes the USB control register like JJOS (2nd connect works). v16: USB_OP (USB mode on / off without a cable pull).  v15: TRACK_OP (mute / solo / solo switch / redraw with the OS's own routines).  v13 (duncehat fork): NOTE_ADD / NOTE_DEL / NOTE_MOVE, see note_subs (v12: TX copy in pieces)
 DIN_CHUNK = 16            # bytes copied per blocked stretch (v11: the whole packet, up to 70 B)
 # v8 (2026-10-16) VISTE (docs/PROTOCOL.md §4.2): ogni vista viva della cassetta B+VBOX_OFF (battito < VALIVE) e' mandata
 #   quando il suo seq cambia e ogni VKEEP:  F0 7D 30 vista ver seq parte nparti <packed7 di <= VPART_B byte> chk F7
@@ -667,6 +668,33 @@ def usb_subs(m):
 PEEK7, PK7_LEN, PK7_MAX, PK7_BAD = 0x28, 10, 63, 0x7F           # RXN = 7D 28 id a0..a4 n chk
 HASH, HASH_LEN, HASH_MAX = 0x2A, 11, 4096                         # RXN = 7D 2A id a0..a4 l0 l1 chk
 FNV_SEED, FNV_PRIME = 0x811C9DC5, 0x01000193
+# v19 (duncehat, 2026-12-23) SEQ_DUMP: PEEK7 still sends 16 bytes per note, but from one note to the next most of them
+#   stay the same (type 0x90, the zero bytes, often track / length / the high tick bytes). So: per event a u16 mask
+#   (bit j = byte j differs from the event before) + only those bytes; ~6-7 bytes per note instead of 16.
+#     2C SEQ_DUMP F0 7D 2C id addr5x7 count2x7 flags chk F7      -> F0 7D 2D id st n <packed7 of the stream> chk F7
+#        addr = first event (x4), count = events at most (1..16383), flags bit 0 = FIRST: the event before counts as
+#        16 zero bytes (start of the event list), else it is the 16 bytes at addr - 16 (straight from memory: the MPC
+#        keeps no state between requests, so two requests can be in flight). The MPC puts in as many whole events as
+#        fit in DUMP_RAW stream bytes (n of them, in order; the app asks again for the rest).
+#        stream per event: mask lo, mask hi, then byte j for every set bit j (j = 0..15).
+#        st 0 ok, 3 bad request (length, chk, count 0, addr not x4, range not inside SDRAM): n = 0, no stream.
+#   Cost: ~260 instructions per event, at most 31 events (~8000) in one fire. Interrupts never blocked.
+SEQ_DUMP, DUMP_LEN, DUMP_RAW, DUMP_FIRST = 0x2C, 12, 62, 1        # RXN = 7D 2C id a0..a4 c0 c1 flags chk
+ZERO16 = pg.alloc_buf(16)                                         # "the event before the first one" (zeroed)
+RAW = pg.alloc_buf(64)                                            # the stream before packed7
+
+def dump_ref(mem, addr, count, first, raw_max=DUMP_RAW):
+    """Python reference of SEQ_DUMP (mem(a, n) -> bytes): -> (n events, stream bytes)."""
+    prev = bytes(16) if first else mem(addr - 16, 16)
+    out = bytearray(); n = 0
+    for i in range(count):
+        cur = mem(addr + 16 * i, 16)
+        diff = [j for j in range(16) if cur[j] != prev[j]]
+        if len(out) + 2 + len(diff) > raw_max: break
+        mask = sum(1 << j for j in diff)
+        out += bytes([mask & 0xFF, mask >> 8]) + bytes(cur[j] for j in diff)
+        prev = cur; n += 1
+    return n, bytes(out)
 RAM_TOP5 = 0x11                                                   # addr >> 27 == 0x11: 0x88000000..0x8FFFFFFF
 
 def fast_subs(m):
@@ -685,6 +713,15 @@ def fast_subs(m):
         a.movb_ld(1, 4); a.extu_b(4, 4); a.mov_rm_rn(3, 0); a.and_imm(0x7F); a.cmpeq(4, 0); m.bf_far(bad)
     def top5(r):                                                  # r0 = r >> 27
         a.mov_rm_rn(r, 0); a.shlr16(0); a.shlr8(0); a.shlr2(0); a.shlr(0)
+    def pack7():                                                  # r5 bytes at r4 -> packed7 at r10. r0-r3, r12
+        kgl = m.newlabel('pgl'); kge = m.newlabel('pge'); a.deflabel(kgl); a.tst_rr(5, 5); a.bt_lbl(kge)
+        a.mov_rm_rn(10, 12); a.add_imm(1, 10); a.mov_imm(0, 3); a.mov_imm(1, 1); a.mov_imm(7, 2)   # r12 = high-bit byte, r1 = bit
+        kbl = m.newlabel('pbl'); kbe = m.newlabel('pbe'); a.deflabel(kbl)
+        a.movb_ld(4, 0); a.add_imm(1, 4); a.tst_imm(0x80); khb = m.newlabel('phb'); a.bt_lbl(khb); a.or_rr(1, 3); a.deflabel(khb)
+        a.and_imm(0x7F); a.movb_st(0, 10); a.add_imm(1, 10); a.shll(1)
+        a.dt(5); a.bt_lbl(kbe); a.dt(2); a.bf_lbl(kbl)
+        a.deflabel(kbe); a.movb_st(3, 12); a.bra_lbl(kgl); a.nop()
+        a.deflabel(kge)
 
     # ---- PEEK7 ----
     kbad = m.newlabel('kbad')
@@ -696,14 +733,8 @@ def fast_subs(m):
     a.tst_rr(5, 5); m.bt_far(kbad)
     a.mov_imm(PK7_MAX, 0); a.cmphs(5, 0); m.bf_far(kbad)          # T = 63 >= n
     a.movb_st(5, 10); a.add_imm(1, 10)
-    kgl = m.newlabel('kgl'); kge = m.newlabel('kge'); a.deflabel(kgl); a.tst_rr(5, 5); a.bt_lbl(kge)
-    a.mov_rm_rn(10, 12); a.add_imm(1, 10); a.mov_imm(0, 3); a.mov_imm(1, 1); a.mov_imm(7, 2)   # r12 = high-bit byte, r1 = bit
-    kbl = m.newlabel('kbl'); kbe = m.newlabel('kbe'); a.deflabel(kbl)
-    a.movb_ld(4, 0); a.add_imm(1, 4); a.tst_imm(0x80); khb = m.newlabel('khb'); a.bt_lbl(khb); a.or_rr(1, 3); a.deflabel(khb)
-    a.and_imm(0x7F); a.movb_st(0, 10); a.add_imm(1, 10); a.shll(1)
-    a.dt(5); a.bt_lbl(kbe); a.dt(2); a.bf_lbl(kbl)
-    a.deflabel(kbe); a.movb_st(3, 12); a.bra_lbl(kgl); a.nop()
-    a.deflabel(kge); a.movl_pool('ms_chk', 2); a.jmp(2); a.nop()
+    pack7()
+    a.movl_pool('ms_chk', 2); a.jmp(2); a.nop()
     m.pool_jump()
     a.deflabel(kbad); a.mov_imm(PK7_BAD, 0); a.movb_st(0, 10); a.add_imm(1, 10)
     a.movl_pool('ms_chk', 2); a.jmp(2); a.nop()
@@ -730,6 +761,52 @@ def fast_subs(m):
     a.deflabel(hrep); a.movb_st(7, 10); a.add_imm(1, 10)
     for _ in range(5):
         a.mov_rm_rn(3, 0); a.and_imm(0x7F); a.movb_st(0, 10); a.add_imm(1, 10); a.shlr2(3); a.shlr2(3); a.shlr2(3); a.shlr(3)
+    a.movl_pool('ms_chk', 2); a.jmp(2); a.nop()
+    m.pool_jump()
+
+    # ---- SEQ_DUMP (v19). r8 / r9 belong to ms_rx (its RX read pointer and the queue's write pointer): saved ----
+    dbad = m.newlabel('dbad'); dpop = m.newlabel('dpop')
+    a.deflabel('ms_dump')
+    a.movl_st_dec(8, 15); a.movl_st_dec(9, 15)
+    rx_chk(DUMP_LEN, dbad)
+    m.pool_jump()
+    rx_v(3, 5); a.mov_rm_rn(0, 11)                                # r11 = first event
+    rx_v(8, 2); a.mov_rm_rn(0, 12)                                # r12 = count
+    a.tst_rr(12, 12); m.bt_far(dbad)
+    a.mov_rm_rn(11, 0); a.tst_imm(3); m.bf_far(dbad)
+    m.imm32(ZERO16, 9)                                            # r9 = the event before: 16 zeros (FIRST) ...
+    m.imm32(RXBUF + 10, 1); a.movb_ld(1, 0); a.tst_imm(DUMP_FIRST); dfz = m.newlabel('dfz'); a.bf_lbl(dfz)
+    a.mov_rm_rn(11, 9); a.add_imm(-16, 9)                         # ... or the 16 bytes before addr (in SDRAM too;
+    top5(9); a.mov_imm(RAM_TOP5, 1); a.cmpeq(1, 0); m.bf_far(dbad)   # ZERO16 is our own scratch, uncached 0xA8..)
+    a.deflabel(dfz)
+    top5(11); a.mov_imm(RAM_TOP5, 1); a.cmpeq(1, 0); m.bf_far(dbad)
+    a.mov_rm_rn(12, 2); a.shll2(2); a.shll2(2); a.add_rr(11, 2); a.add_imm(-1, 2)   # last byte asked for
+    top5(2); a.mov_imm(RAM_TOP5, 1); a.cmpeq(1, 0); m.bf_far(dbad)
+    m.pool_jump()
+    m.imm32(RAW, 8); a.mov_imm(DUMP_RAW, 7); a.mov_imm(0, 6)       # r8 = stream out, r7 = room, r6 = n
+    dl = m.newlabel('dl'); dend = m.newlabel('dend'); a.deflabel(dl)
+    a.tst_rr(12, 12); a.bt_lbl(dend)
+    a.mov_rm_rn(11, 1); a.mov_rm_rn(9, 2); a.mov_imm(0, 3); a.mov_imm(1, 4); a.mov_imm(16, 5); a.mov_imm(0, 14)
+    dml = m.newlabel('dml'); dms = m.newlabel('dms'); a.deflabel(dml)               # r3 = mask, r14 = bytes that differ
+    a.movb_ld(1, 0); a.add_imm(1, 1); a.movb_ld(2, 13); a.add_imm(1, 2); a.cmpeq(0, 13); a.bt_lbl(dms)
+    a.or_rr(4, 3); a.add_imm(1, 14)
+    a.deflabel(dms); a.shll(4); a.dt(5); a.bf_lbl(dml)
+    a.mov_rm_rn(14, 0); a.add_imm(2, 0); a.cmpgt(7, 0); a.bt_lbl(dend)            # doesn't fit any more: done
+    a.sub(0, 7)
+    a.mov_rm_rn(3, 0); a.movb_st(0, 8); a.add_imm(1, 8); a.shlr8(0); a.movb_st(0, 8); a.add_imm(1, 8)
+    a.mov_rm_rn(11, 1); a.mov_imm(1, 4); a.mov_imm(16, 5)
+    del_ = m.newlabel('del'); des = m.newlabel('des'); a.deflabel(del_)
+    a.tst_rr(4, 3); a.bt_lbl(des); a.movb_ld(1, 0); a.movb_st(0, 8); a.add_imm(1, 8)
+    a.deflabel(des); a.add_imm(1, 1); a.shll(4); a.dt(5); a.bf_lbl(del_)
+    a.mov_rm_rn(11, 9); a.add_imm(16, 11); a.add_imm(1, 6); a.add_imm(-1, 12)
+    a.bra_lbl(dl); a.nop()
+    a.deflabel(dend)
+    a.mov_imm(ST_OK, 0); a.movb_st(0, 10); a.add_imm(1, 10); a.movb_st(6, 10); a.add_imm(1, 10)
+    m.imm32(RAW, 4); a.mov_imm(DUMP_RAW, 5); a.sub(7, 5)
+    pack7()
+    a.bra_lbl(dpop); a.nop()
+    a.deflabel(dbad); a.mov_imm(ST_BAD, 0); a.movb_st(0, 10); a.add_imm(1, 10); a.mov_imm(0, 0); a.movb_st(0, 10); a.add_imm(1, 10)
+    a.deflabel(dpop); a.movl_ld_inc(15, 9); a.movl_ld_inc(15, 8)
     a.movl_pool('ms_chk', 2); a.jmp(2); a.nop()
     m.pool_jump()
 
@@ -947,6 +1024,9 @@ def inactive_and_subs(m):
     nhs = m.newlabel('nhs'); a.mov_imm(HASH, 0); a.cmpeq(0, 13); a.bf_lbl(nhs)           # v18: HASH
     a.movl_pool('ms_hash', 2); a.jmp(2); a.nop()
     a.deflabel(nhs)
+    ndp = m.newlabel('ndp'); a.mov_imm(SEQ_DUMP, 0); a.cmpeq(0, 13); a.bf_lbl(ndp)       # v19: SEQ_DUMP
+    a.movl_pool('ms_dump', 2); a.jmp(2); a.nop()
+    a.deflabel(ndp)
     ntk = m.newlabel('ntk'); a.mov_imm(TRACK_OP, 0); a.cmpeq(0, 13); a.bf_lbl(ntk)        # v15: TRACK_OP
     a.movl_pool('ms_trk', 2); a.jmp(2); a.nop()
     a.deflabel(ntk)
@@ -1682,6 +1762,97 @@ if __name__ == '__main__':
     print("  ok v18 carico PEEK7 63: %d B/s (PEEK 32: %d B/s, x%.2f); due in volo: %d B/s (x%.2f), in ordine, nessuna persa;"
           "\n     interrupt bloccati al massimo %d istruzioni"
           % (n63 * 63 // 2, n32 * 32 // 2, n63 * 63 / (n32 * 32), n2 * 63 // 2, n2 * 63 / (n32 * 32), max(m63, m2)))
+    # ---- v19 (duncehat) tests: SEQ_DUMP ----
+    import random
+    rnd = random.Random(19)
+    DSEQ = 0x88E40000
+    def beat_events(bars=16):
+        """a busy beat like Rufus' sequences: 6 drum tracks (kick, snare, hats every 16th, perc, chords of 2-3 pads at
+        one tick), 12 LEVELS tune bytes on one track, an OCTNOTES octave byte now and then, then the end marker"""
+        ev = []
+        for b_ in range(bars):
+            t0 = b_ * 384
+            for k in range(16):
+                ev.append((t0 + 24 * k, 3, 42, 60 + rnd.randrange(60), 12, 0, 0))             # hats
+            for k in (0, 6, 10):
+                ev.append((t0 + 24 * k, 1, 36, 127, 40, 0, 0))                               # kick
+            for k in (4, 12):
+                ev.append((t0 + 24 * k, 2, 38, 100 + rnd.randrange(27), 30, 0, 0))           # snare
+                ev.append((t0 + 24 * k, 5, 39, 90, 30, 0, 0))                                # clap on top
+            for k in range(0, 16, 3):
+                ev.append((t0 + 24 * k + rnd.randrange(8), 4, 47 + k % 5, 70 + rnd.randrange(50), 18, 0, 0))
+            for k in range(4):
+                ev.append((t0 + 96 * k, 6, 60, 110, 90, (k * 20) & 0xFF, k % 2))           # tuned + octave
+        ev.sort(key=lambda e_: e_[0])
+        raw = b''.join(struct.pack('<IBBBBHBB4s', t, tr, 0x90, nt, vl, ln, 0, lv, bytes([oc, 0, 0, 0]))
+                       for t, tr, nt, vl, ln, lv, oc in ev)
+        return raw + struct.pack('<I12x', 0x7FFFFFFF)
+    def mem(a_, n_): return bytes(e.rd(a_ + k, 1) for k in range(n_))
+    def dump_req(idn, addr, count, first, bad_chk=False, extra=False):
+        body = [0x2C, idn] + v(addr, 5) + v(count, 2) + [1 if first else 0] + ([0] if extra else [])
+        return [0xF0, 0x7D] + body + [ck(body) ^ (1 if bad_chk else 0), 0xF7]
+    def undump(stream, n_, prev):
+        out, p_ = [], 0
+        for _ in range(n_):
+            mk = stream[p_] | stream[p_ + 1] << 8; p_ += 2; cur = bytearray(prev)
+            for jj in range(16):
+                if mk >> jj & 1: cur[jj] = stream[p_]; p_ += 1
+            out.append(bytes(cur)); prev = cur
+        assert p_ == len(stream), (p_, len(stream))
+        return out
+    EVS = beat_events()
+    for k, b_ in enumerate(EVS): h.ram_w8(DSEQ + k, b_)
+    NEV = len(EVS) // 16
+    # one request at a time, the way the app continues after a short reply: whole list back byte for byte
+    got_ev, at, idn, first, nreq, stream_bytes = [], 0, 90, True, 0, 0
+    while at < NEV:
+        idn = idn % 120 + 1
+        r = ask(dump_req(idn, DSEQ + 16 * at, NEV - at, first), 0x2D, nf=30); nreq += 1
+        assert r[2:4] == [idn, 0] and ck(r[1:-1]) == r[-1], r[:6]
+        n_ = r[4]; stream = bytes(unpk7(r[5:-1], len(r[5:-1]) - (len(r[5:-1]) + 7) // 8)[0])
+        assert len(r) + 2 <= 80 and len(stream) <= DUMP_RAW, (len(r), len(stream))
+        ref_n, ref_s = dump_ref(mem, DSEQ + 16 * at, NEV - at, first)
+        assert (n_, stream) == (ref_n, ref_s), (at, n_, ref_n)
+        prev = bytes(16) if first else EVS[16 * at - 16:16 * at]
+        got_ev += undump(stream, n_, prev); at += n_; first = False; stream_bytes += len(stream)
+    assert b''.join(got_ev) == EVS
+    print("  ok v19 SEQ_DUMP: %d events (%d notes) back byte for byte in %d replies = the Python reference; %.1f B per event"
+          " (PEEK7: 16)" % (NEV, NEV - 1, nreq, stream_bytes / NEV))
+    for k, (ad, cnt, fst, kw) in enumerate(((DSEQ, 0, True, {}), (DSEQ + 2, 4, True, {}), (DSEQ, 4, True, dict(bad_chk=True)),
+                                           (DSEQ, 4, True, dict(extra=True)), (0x88000000, 4, False, {}),
+                                           (0x8FFFFFF0, 4, True, {}), (0xA4000000, 1, True, {}))):
+        r = ask(dump_req(100 + k, ad, cnt, fst, **kw), 0x2D)
+        assert r[2:5] == [100 + k, ST_BAD, 0] and len(r) == 6, (hex(ad), cnt, fst, kw, r)
+    print("  ok v19 SEQ_DUMP refused (3, nothing read): count 0, addr not x4, chk, length, the event before / the last"
+          " one outside SDRAM, MMIO")
+    # the app's way: two requests in flight, count guessed from the last replies, the rest asked again
+    def dump_load(seconds):
+        evs_done = fr = 0; idn = 30; out = {}; todo = [0]; avg = 7.0; nxt = 0
+        while fr < int(seconds * 344):
+            while len(out) < 2:
+                if todo: at_ = todo.pop(0)
+                else: at_ = nxt
+                cnt = max(2, min(31, int(DUMP_RAW / avg)))
+                cnt = min(cnt, NEV - at_) if at_ < NEV else cnt
+                if at_ >= NEV: at_ = 0; nxt = 0                                 # (loop the list for the speed test)
+                nxt = max(nxt, at_ + cnt)
+                idn = idn % 120 + 1; rx(dump_req(idn, DSEQ + 16 * at_, cnt, at_ == 0)); out[idn] = (at_, cnt)
+            fire_t(1); fr += 1
+            for p_ in pkts():
+                if p_[:2] == [0x7D, 0x2D]:
+                    at_, cnt = out.pop(p_[2]); n_ = p_[4]
+                    sb = len(p_[5:-1]) - (len(p_[5:-1]) + 7) // 8
+                    if n_: avg = 0.7 * avg + 0.3 * (sb / n_)
+                    if n_ < cnt: todo.append(at_ + n_)
+                    evs_done += n_
+        return evs_done
+    srun[1] = 0; nd = dump_load(2); md = srun[1]; fire_t(60); pkts()
+    assert md <= MASK_MAX, md
+    pk7_notes = n2 * 63 / 16 / 2
+    assert nd / 2 > 1.8 * pk7_notes, (nd / 2, pk7_notes)
+    print("  ok v19 carico SEQ_DUMP (2 in volo): %d note/s (PEEK7 2 in volo: %d note/s, x%.2f; PEEK 32: %d note/s, x%.2f);"
+          "\n     interrupt bloccati al massimo %d istruzioni" % (nd / 2, pk7_notes, nd / 2 / pk7_notes, n32 * 2 / 2,
+                                                              nd / 2 / (n32 * 2 / 2), md))
     # ---- v13 (duncehat) tests: NOTE_ADD / NOTE_DEL / NOTE_MOVE on a fake arena (current sequence + one after it) ----
     from testseq import make_seq
     SEQA, SEQB = make_seq(), make_seq(bars=4, track=2)

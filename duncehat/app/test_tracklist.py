@@ -20,6 +20,8 @@ Checks:
        on the MPC (own name, program, MIDI channel) is listed, a plain one isn't; 48 on lists all 48 (empty ones
        dimmed, the top bar still counts tracks with notes), a re-read keeps them; 48 off goes back without pinning
        what 48 showed; the track menu has no "Show a track without notes" while 48 is on
+    7. mute with "hide muted" on: a track you mute stays listed, greyed out, its notes stay in the grid; ticking
+       hide muted again hides it; unmute = normal again (Rufus 2026-12-25: a muted track must not vanish)
 """
 import os
 import sys
@@ -80,6 +82,7 @@ sent, msgs, logs = [], [], []
 L.sent.connect(sent.append)
 page.message.connect(msgs.append)
 page.logged.connect(logs.append)
+page.live.journaled.connect(lambda e: logs.append(e["label"]))   # undoable jobs: a journal entry instead
 L.start()
 page.show()
 live, grid = page.live, page.grid
@@ -399,6 +402,81 @@ assert sorted(page.rows) == list(range(1, 49)), sorted(page.rows)
 page.all48_btn.setChecked(False)
 settle(0.2)
 print("ok  48 on + another sequence: its table read, all 48 listed")
+
+# 7. muting with "hide muted" on: greyed, not gone
+real = sorted(t for t in page.rows if not page.rows[t].empty)
+mt = next(t for t in real if not live.seq["tracks"][t]["muted"])
+page.hide_cb.setChecked(True)
+settle(0.2)
+def listed(t):
+    return not page.tracks.item(sorted(page.rows).index(t)).isHidden()
+assert listed(mt)
+page.rows[mt].mute.click()
+wait(lambda: live.seq["tracks"][mt]["muted"], 10, "mute")
+settle(0.5)
+assert listed(mt), "a track muted while hide muted is on vanished"
+assert page.rows[mt].muted and seqtrack.MUTED_GREY in page.rows[mt].name.styleSheet()
+assert mt in {n.track for n in grid._shown_notes()}, "its notes went from the grid"
+page.hide_cb.setChecked(False)
+page.hide_cb.setChecked(True)
+settle(0.2)
+assert not listed(mt) and mt not in {n.track for n in grid._shown_notes()}
+page.hide_cb.setChecked(False)
+settle(0.2)
+page.rows[mt].mute.click()
+wait(lambda: not live.seq["tracks"][mt]["muted"], 10, "unmute")
+settle(0.5)
+assert listed(mt) and not page.rows[mt].muted and seqtrack.MUTED_GREY not in page.rows[mt].name.styleSheet()
+print(f"ok  hide muted on + mute track {mt:02d}: stays listed, greyed, notes kept; re-tick hides it; unmute = normal")
+
+# 8. the MPC changes track while you edit: the highlight (and with Fold the pad rows) stays put, only the badge moves
+a, b, c = real[0], real[1], real[2]
+page.all_btn.setChecked(False)                        # out of the overview (check 6 left it on)
+settle(0.2)
+page._edit_t = 0.0
+if L.mpc_track == a:                                  # already there: no change to follow
+    mpc_on(c)
+mpc_on(a)
+rows_before = {pd: grid.y_of(pd) for pd in range(48)}
+grid.setFocus()
+QTest.keyClick(grid, Qt.Key_Shift)                    # any key / click / wheel in the grid = "editing" for a while
+msgs.clear()
+mpc.page, mpc.trk_field = "MAIN", 0
+mpc.track = b
+wait(lambda: L.mpc_track == b, 10, "MPC on b")
+settle(0.5)
+assert grid.focus_track == a, grid.focus_track
+assert {pd: grid.y_of(pd) for pd in range(48)} == rows_before, "pad rows moved under the mouse"
+assert "MPC is on this track" in page.rows[b].num_lbl.toolTip() and "MPC is on" not in page.rows[a].num_lbl.toolTip()
+assert any("highlight stays on track" in m for m in msgs), msgs
+wait(lambda: grid.focus_track == b, seqtrack.FOLLOW_HOLD_S + 3, "caught up after the edit pause")
+# picking a track yourself during the pause cancels the catch-up
+grid.setFocus()
+QTest.keyClick(grid, Qt.Key_Shift)
+mpc.track = a
+wait(lambda: L.mpc_track == a and page._follow_later == a, 10, "paused again")
+page.sel_cb.setChecked(False)                         # the MPC stays on a: only the app's highlight moves
+left_click(c)
+wait(lambda: grid.focus_track == c, 5, "own pick")
+settle(seqtrack.FOLLOW_HOLD_S + 1.0)
+assert L.mpc_track == a and grid.focus_track == c, f"the app went back to the MPC's track {grid.focus_track} after your own pick"
+# ... and so does a pick through the app itself (note menu Go to track / Move / Copy = _focus, not from the list)
+grid.setFocus()
+QTest.keyClick(grid, Qt.Key_Shift)
+mpc.track = b
+wait(lambda: L.mpc_track == b and page._follow_later == b, 10, "paused (Go to track)")
+page._focus(a)                                        # like "Go to track 0a" in the note menu
+settle(seqtrack.FOLLOW_HOLD_S + 1.0)
+assert grid.focus_track == a, f"Go to track {a:02d} undone by the catch-up ({grid.focus_track})"
+mpc.track = c
+wait(lambda: L.mpc_track == c, 10, "MPC on c")
+page.sel_cb.setChecked(True)
+held = time.monotonic()
+page._edit_t = 0.0                                    # not editing: follows at once
+mpc_on(b)
+assert time.monotonic() - held < 2.0
+print(f"ok  MPC to track {b:02d} while editing track {a:02d}: highlight + pad rows stay, badge moves, says so, "
+      f"follows once you stop, your own pick wins; not editing: follows to {b:02d} at once")
 
 L.stop()
 print("ALL OK")

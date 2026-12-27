@@ -14,7 +14,7 @@ The MPC500 on your desktop. Two modes, and one parked:
 ## Run
 
 ```
-pip install PySide6 mido python-rtmidi
+pip install PySide6 mido python-rtmidi numpy
 python duncehat.py            # real MPC (U2MIDI cable, Open500 + MIDISCR.WAV loaded)
 python duncehat.py --demo     # virtual MPC, no hardware
 python duncehat.py --live-writes   # SEQ + TRACK may write into the MPC's RAM (mute/unmute), not flash
@@ -66,6 +66,10 @@ so a lost reply can't press a button twice.
 | `history_panel.py` | the history list |
 | `lcd.py`, `lcdfont.py` | the 2×16 LCD (shared by both modes) |
 | `theme.py` | colours sampled from photos of my MPC500 |
+| `sampleedit.py` | SAMPLE + PROG mode: waveform, chop, pads, preview on the PC, bounce to the card |
+| `chop.py` | where the cuts go (hits / equal / beat grid, zero crossings) and slices → samples |
+| `wavio.py` | WAV in (any format) and out (16-bit 44.1 kHz, what the MPC loads) |
+| `pgmfile.py` | MPC500 .PGM program files (the MPC1000 format, 64 pads, 48 used) |
 
 Projects autosave every minute to `Documents/duncehatOS/autosave.dhat.json`.
 

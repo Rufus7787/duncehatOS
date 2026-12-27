@@ -62,6 +62,13 @@ USBOPS_VERSION = 17              # MIDI Screen version with a working USB_OP (v1
 PEEK7, PEEK7_R, HASH, HASH_R = 0x28, 0x29, 0x2A, 0x2B
 PEEK7_MAX, PEEK7_REFUSED, HASH_MAX = 63, 0x7F, 4096
 FAST_VERSION = 18                # MIDI Screen version that knows PEEK7 + HASH
+# MIDI Screen v19: SEQ_DUMP = sequence events as byte differences: per event a u16 mask (bit j = byte j differs from
+#   the event before) + only those bytes (~6-7 B per note instead of 16), packed7. Stateless: the event before is the
+#   16 bytes at addr - 16 on the MPC (or 16 zeros with FIRST), so two requests can be in flight.
+#   request 7D 2C id addr5x7 count2x7 flags chk, reply 7D 2D id status n <packed7 stream> chk (n events, in order)
+SEQ_DUMP, SEQ_DUMP_R = 0x2C, 0x2D
+DUMP_FIRST, DUMP_RAW, DUMP_COUNT_MAX = 1, 62, 16383
+DUMP_VERSION = 19                # MIDI Screen version that knows SEQ_DUMP
 LS_MODES = ["Load", "Save", "Delete", "USB", "Format"]     # LOAD page function, byte 0x881C3F5C
 SOLO_SWITCH = 0x881D3B78         # u16: 1 = solo is on (only bit-6 tracks play, mutes ignored). The OS sets it when
                                  # TRACK MUTE opens in SOLO mode and clears it when the page is left.
@@ -212,6 +219,45 @@ def fnv_hash(b):
     return h
 
 
+def dump_encode(mem, addr, count, first, raw_max=DUMP_RAW):
+    """SEQ_DUMP's encoder (the virtual MPC; the same as dump_ref in sdk/addons/wav_midiscreen.py, which the firmware
+    test checks against). mem(addr, n) -> bytes. -> (events encoded, stream bytes)."""
+    prev = bytes(16) if first else bytes(mem(addr - 16, 16))
+    out, n = bytearray(), 0
+    for i in range(count):
+        cur = bytes(mem(addr + 16 * i, 16))
+        diff = [j for j in range(16) if cur[j] != prev[j]]
+        if len(out) + 2 + len(diff) > raw_max:
+            break
+        mask = sum(1 << j for j in diff)
+        out += bytes([mask & 0xFF, mask >> 8]) + bytes(cur[j] for j in diff)
+        prev, n = cur, n + 1
+    return n, bytes(out)
+
+
+def dump_decode(stream, n, prev):
+    """SEQ_DUMP stream -> n events of 16 bytes. prev = the 16 bytes of the event before (16 zeros for FIRST).
+    Raises ValueError if the stream doesn't hold exactly n events."""
+    out, p, prev = [], 0, bytes(prev)
+    for _ in range(n):
+        if p + 2 > len(stream):
+            raise ValueError("SEQ_DUMP stream too short")
+        mask = stream[p] | stream[p + 1] << 8
+        p += 2
+        cur = bytearray(prev)
+        for j in range(16):
+            if mask >> j & 1:
+                if p >= len(stream):
+                    raise ValueError("SEQ_DUMP stream too short")
+                cur[j] = stream[p]
+                p += 1
+        prev = bytes(cur)
+        out.append(prev)
+    if p != len(stream):
+        raise ValueError("SEQ_DUMP stream has bytes left over")
+    return out
+
+
 def u16(b, i):
     return b[i] | b[i + 1] << 8
 
@@ -261,6 +307,12 @@ def decode(data):
         if data[3] == PEEK7_REFUSED:
             return {"type": "reply", "cmd": cmd, "id": data[2], "bytes": [], "refused": True}
         return {"type": "reply", "cmd": cmd, "id": data[2], "bytes": unpack7(data[4:n - 1])[:data[3]]}
+    if cmd == SEQ_DUMP_R and n >= 6:
+        if chk(data, 1, n - 1) != data[n - 1]:
+            return {"type": "bad"}
+        packed = data[5:n - 1]
+        stream = unpack7(packed)[:len(packed) - (len(packed) + 7) // 8]
+        return {"type": "reply", "cmd": cmd, "id": data[2], "status": data[3], "n": data[4], "stream": stream}
     if cmd == HASH_R and n >= 10:
         if chk(data, 1, n - 1) != data[n - 1]:
             return {"type": "bad"}
@@ -354,6 +406,13 @@ def encode_peek7(rid, addr, n):
     return body + [chk(body, 1, len(body))]
 
 
+def encode_dump(rid, addr, count, first):
+    """SEQ_DUMP 0x2C (MIDI Screen v19): up to count events from addr (x4) as byte differences."""
+    body = [OPEN500, SEQ_DUMP, rid & 0x7F] + enc7(addr, 5) + enc7(max(1, min(DUMP_COUNT_MAX, count)), 2) + \
+        [DUMP_FIRST if first else 0]
+    return body + [chk(body, 1, len(body))]
+
+
 def encode_hash(rid, addr, length):
     """HASH 0x2A (MIDI Screen v18): FNV-1a (fnv_hash) of length bytes at addr; both multiples of 4, length <= 4096."""
     body = [OPEN500, HASH, rid & 0x7F] + enc7(addr, 5) + enc7(length, 2)
@@ -427,7 +486,7 @@ def encode_usb_op(rid, op):
 def reply_for(cmd):
     return {PING: PONG, PEEK: PEEK_R, POKE: POKE_R, EVENT: EVENT_R, CAPS: CAPS_R, ACTION: ACTION_R,
             NOTE_ADD: NOTE_ADD_R, NOTE_DEL: NOTE_DEL_R, NOTE_MOVE: NOTE_MOVE_R, SEQ_OP: SEQ_OP_R,
-            TRACK_OP: TRACK_OP_R, USB_OP: USB_OP_R, PEEK7: PEEK7_R, HASH: HASH_R}[cmd]
+            TRACK_OP: TRACK_OP_R, USB_OP: USB_OP_R, PEEK7: PEEK7_R, HASH: HASH_R, SEQ_DUMP: SEQ_DUMP_R}[cmd]
 
 
 # ------------------------------------------------------------------ MPC500 default pad notes
@@ -471,4 +530,19 @@ if __name__ == "__main__":
     r = [0x7D, 0x2B, 70, 0] + enc7(0xDEADBEEF, 5)
     d = decode(r + [chk(r, 1, len(r))]); assert d["hash"] == 0xDEADBEEF and d["status"] == 0, d
     assert fnv_hash(b"") == 0x811C9DC5 and fnv_hash(bytes(4)) == (0x811C9DC5 * 0x01000193) & 0xFFFFFFFF
+    # SEQ_DUMP: encode -> reply -> decode round trip, same layout as the emulator test (dump_req in wav_midiscreen.py)
+    import struct as _st
+    evs = b"".join(_st.pack("<IBBBBHBB4s", 24 * k, 1 + k % 3, 0x90, 36 + k % 5, 100, 12, 0, 0, bytes(4))
+                   for k in range(20)) + _st.pack("<I12x", 0x7FFFFFFF)
+    mem = lambda a, n: evs[a - 0x1000:a - 0x1000 + n]
+    body = encode_dump(9, 0x1000, 21, True)
+    assert body[:3] == [0x7D, 0x2C, 9] and body[10] == DUMP_FIRST and len(body) == 12 and body[-1] == chk(body, 1, 11)
+    n, stream = dump_encode(mem, 0x1000, 21, True)
+    r = [0x7D, 0x2D, 9, 0, n] + pack7(list(stream))
+    d = decode(r + [chk(r, 1, len(r))])
+    assert d["n"] == n and bytes(d["stream"]) == stream and 1 < n < 21, (n, d)
+    got = dump_decode(bytes(d["stream"]), n, bytes(16))
+    n2, s2 = dump_encode(mem, 0x1000 + 16 * n, 21 - n, False)
+    got += dump_decode(s2, n2, got[-1])
+    assert b"".join(got) == evs[:16 * (n + n2)] and len(stream) <= DUMP_RAW, (n, n2)
     print("protocol ok")
