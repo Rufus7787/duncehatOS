@@ -19,6 +19,7 @@ FILES = ["AUTOLOAD.ALL", "DJ-Hip_Set.PGM", "DRUMS2.PGM", "ARUMS2.PGM", "NJEMTOPJ
          "Top_Set.PGM", "emptyprogram.PGM", "KICK_01.WAV", "SNARE_02.WAV", "HAT_CL.WAV"]
 PADS = ["KICK_01", "SNARE_02", "HAT_CL", "HAT_OP", "CLAP_X", "RIM_09", "TOM_LO", "TOM_HI", "PERC_3", "VOX_HEY",
         "BASS_C1", "STAB_F"] + [""] * 36
+SMP_MGR, SMP_FIRST = 0x8848ED30, 0x88600000          # sample manager; where the fake sample list starts
 OTHER = ["Grid Seq", "Chop Shop", "Pad Mute", "Scale Pads", "Seq Tools", "Master FX"]
 
 
@@ -191,6 +192,14 @@ class VirtualMPC:
             prog[0x18 + p * 0xA4 + 0x71] = 1                      # filter type: lowpass
             prog[0x18 + p * 0xA4 + 0x90] = 50                     # pan: centre
         self.prog = prog                 # program #0; add_program() appends more right after it (like the real RAM)
+        # the sample list (sample manager 0x8848ED30, load-sample-findings §3): contiguous blocks, next = blk + size,
+        # size 0 = the end. Only the block headers exist here (name, frames, stereo stride, start, end)
+        self.samples = {}                # block address -> bytearray(0x100) header
+        self._smp_end = SMP_FIRST
+        self.smp_lock = 0                # MGR+0x24: != 0 while the OS moves blocks (delete / compaction)
+        for k, name in enumerate(n for n in PADS if n):
+            frames = 6000 + 2100 * k
+            self.add_sample(name, frames, *((1200, frames - 3001) if name == "SNARE_02" else ()))
 
     def used_seqs(self):
         """Numbers that have a block (= not 'unused')."""
@@ -398,6 +407,34 @@ class VirtualMPC:
             v = ahead[0]
         self.next_seq = v if v != self.seq_num else None
 
+    def add_sample(self, name, frames, start=0, end=None, stereo=False):
+        """A sample block at the end of the list (like a LOAD). Returns its address."""
+        import struct
+        hdr = bytearray(0x100)
+        stride = ((frames + 0x2FF) & ~0x7F) if stereo else 0
+        size = 0x100 + ((frames + 0x2FF) & ~0x7F) * (2 if stereo else 1) * 2
+        struct.pack_into("<I", hdr, 0, size)
+        hdr[4:20] = name.encode()[:16].ljust(16, b"\0")
+        struct.pack_into("<IIII", hdr, 0x18, frames, stride, start, frames - 1 if end is None else end)
+        addr = self._smp_end
+        self.samples[addr] = hdr
+        self._smp_end += size
+        return addr
+
+    def _poke_sample(self, x, v):
+        for a, h in self.samples.items():
+            if a <= x < a + len(h):
+                h[x - a] = v
+                self.sample_pokes = getattr(self, "sample_pokes", 0) + 1
+                return True
+        return False
+
+    def sample_header(self, name):
+        for a, h in self.samples.items():
+            if h[4:20].split(b"\0")[0].decode() == name:
+                return a, h
+        return None, None
+
     def add_program(self, name, pad_notes):
         """Another program in RAM (index = how many there were), with its own name and pad -> note table."""
         prog = bytearray(P.PROG_STRIDE)
@@ -445,6 +482,8 @@ class VirtualMPC:
                         self.prog[addr + k - P.PROG_BASE] = v           # writes into program #0 (pad panel)
                     elif self.synth and addr + k in self.synth.mem:
                         self.synth.mem[addr + k] = v
+                    elif self._poke_sample(addr + k, v):
+                        pass                                            # a sample header (trim from PROGRAMS)
                     else:
                         self.mem[addr + k] = v
                 if self.synth:
@@ -640,6 +679,17 @@ class VirtualMPC:
             b = [self.seq_num & 0xFF, self.seq_num >> 8, self.track & 0xFF, self.track >> 8]
             off = addr - P.CUR_SEQ
             return (b[off:off + n] + [0] * n)[:n]
+        if SMP_MGR <= addr < SMP_MGR + 0x28:              # sample manager: first, limit, current, ..., lock
+            import struct
+            m = bytearray(0x28)
+            struct.pack_into("<III", m, 0, SMP_FIRST, SMP_FIRST + 0x2000000, max(self.samples or [SMP_FIRST]))
+            struct.pack_into("<I", m, 0x24, self.smp_lock)
+            off = addr - SMP_MGR
+            return (list(m[off:off + n]) + [0] * n)[:n]
+        for a, h in self.samples.items():
+            if a <= addr < a + len(h):
+                off = addr - a
+                return list(h[off:off + n]) + [0] * max(0, off + n - len(h))
         if P.PROG_BASE <= addr < P.PROG_BASE + len(self.prog):
             off = addr - P.PROG_BASE
             return list(self.prog[off:off + n]) + [0] * max(0, off + n - len(self.prog))

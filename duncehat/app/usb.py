@@ -153,9 +153,12 @@ class UsbController(QObject):
         self._h = None
 
     # ---- the click
-    def click(self):
+    def click(self, want=None):
+        """Toggle (the top-bar button), or want = "pc" / "mpc": get the card THERE, whichever side it is on now
+        (HW 28 Dec: after a crash the MPC was still in USB mode, and the next "Get WAVs" toggled it BACK)."""
         if self.busy:
             return
+        self._want = want
         if not self.link.connected:
             self.say.emit("USB: the MPC is not connected")
             return
@@ -190,7 +193,12 @@ class UsbController(QObject):
         on = bool(flags & P.USB_F_ON)
         if tag == "usb:status":
             self.on = on
-            if on:
+            if on and getattr(self, "_want", None) == "pc":
+                self.fake_drive = self.link.demo          # already in USB mode: just find the drive
+                self._wait("mount")
+            elif not on and getattr(self, "_want", None) == "mpc":
+                self._done("USB: the card is on the MPC already")
+            elif on:
                 self._to_mpc()
             elif not flags & P.USB_F_LOADPAGE:
                 # the MPC needs 0.1 .. 1.5 s to show LOAD (HW 2026-12-23): ask again every 0.5 s, up to 4 s
@@ -247,8 +255,9 @@ class UsbController(QObject):
                 self._step = None
                 self.link.usb_op(P.UOP_EXIT, "usb:exit")
             elif self._t > self.LOCK_WAIT:
-                self._done(f"USB: Windows wouldn't let go of {self.drive[:2]} (a file still open on it? "
-                           f"error {self._err}). The MPC keeps the USB mode, nothing changed.", ok=False)
+                self._done(f"USB: Windows wouldn't let go of {self.drive[:2]}: close any Explorer window showing "
+                           f"{self.drive[:2]} (or a file open on it, error {self._err}), then click Card → MPC. "
+                           f"The MPC keeps the USB mode, nothing changed.", ok=False)
 
 
 class UsbButton(QPushButton):

@@ -19,25 +19,27 @@ Then on the MPC: LOAD → Load: Program → open the folder → <PROGRAM>.PGM �
 
 Nothing here writes into the MPC's memory. Only files on its card, and only in that program's own folder.
 """
+import json
 import os
+import shutil
+import threading
+import time
 
 import numpy as np
 from PySide6.QtCore import Qt, QObject, QTimer, Signal, QByteArray, QBuffer, QIODevice, QStandardPaths, QPointF, QLineF
 from PySide6.QtGui import QPainter, QColor, QPen, QKeySequence, QShortcut, QPolygonF
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton, QSpinBox,
                                QDoubleSpinBox, QSlider, QRadioButton, QButtonGroup, QCheckBox, QLineEdit, QComboBox,
-                               QFileDialog, QMessageBox, QFrame, QStackedWidget)
+                               QFileDialog, QMessageBox, QFrame, QStackedWidget, QListWidget, QListWidgetItem, QApplication)
 
 import chop as K
 import pgmfile as G
 import wavio as W
-from progedit import PadPanel
+import programs as PR
 from seqtrack import ProgMaps
 from theme import C, qc
 
-BANK_COLS = ["#e8c94a", "#45c8f5", "#9dff3a", "#ff7a5c"]        # same as the PAD panel (progedit.py)
-PAD_ROWS = [(9, 10, 11), (6, 7, 8), (3, 4, 5), (0, 1, 2)]        # pad index in a bank, per row, top row first
-PAD_KEYS = {0: "Z", 1: "X", 2: "C", 3: "A", 4: "S", 5: "D", 6: "Q", 7: "W", 8: "E", 9: "1", 10: "2", 11: "3"}
+from padviews import BANK_COLS, PAD_ROWS, PAD_KEYS, PadGrid      # noqa: F401 (moved there, 28 Dec: the PROGRAMS view uses them too)
 
 
 # ------------------------------------------------------------------ playing on the PC
@@ -82,14 +84,20 @@ class Player(QObject):
         self.t.start(16)
 
     def stop(self):
+        """Stop. The sound's buffer is closed only once its sink is really gone: Qt's audio thread can still read it
+        after sink.stop() (HW 28 Dec: 'QIODevice::read (QBuffer): device not open', then a crash without a
+        traceback after fast pad presses that played on the PC)."""
         self.t.stop()
-        if self.sink:
-            self.sink.stop()
-            self.sink.deleteLater()
-            self.sink = None
-        if self.buf:
-            self.buf.close()
-            self.buf = None
+        sink, buf = self.sink, self.buf
+        self.sink = self.buf = None
+        if sink:
+            sink.stop()
+            if buf:
+                sink.destroyed.connect(lambda _o=None, b=buf: (b.close(), b.deleteLater()))
+            sink.deleteLater()
+        elif buf:
+            buf.close()
+            buf.deleteLater()
         self.position.emit(-1)
 
     def _tick(self):
@@ -328,70 +336,16 @@ class WaveView(QWidget):
         self.update()
 
 
-# ------------------------------------------------------------------ the pads
-class PadGrid(QWidget):
-    hit = Signal(int)                   # pad 0..47
-
-    def __init__(self):
-        super().__init__()
-        self.bank = 0
-        self.names = {}
-        self.current = None
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        banks = QHBoxLayout()
-        self.bank_btns = []
-        for b in range(4):
-            btn = QPushButton("ABCD"[b])
-            btn.setCheckable(True)
-            btn.setFixedWidth(34)
-            btn.clicked.connect(lambda _=False, k=b: self.show_bank(k))
-            banks.addWidget(btn)
-            self.bank_btns.append(btn)
-        banks.addStretch(1)
-        lay.addLayout(banks)
-        grid = QGridLayout()
-        grid.setSpacing(4)
-        self.btns = {}
-        for r, row in enumerate(PAD_ROWS):
-            for c, k in enumerate(row):
-                btn = QPushButton()
-                btn.setFixedSize(112, 56)
-                btn.setFocusPolicy(Qt.NoFocus)
-                btn.pressed.connect(lambda k=k: self.hit.emit(self.bank * 12 + k))
-                grid.addWidget(btn, r, c)
-                self.btns[k] = btn
-        lay.addLayout(grid)
-        self.show_bank(0)
-
-    def show_bank(self, b):
-        self.bank = b
-        for k, btn in enumerate(self.bank_btns):
-            btn.setChecked(k == b)
-        self.refresh()
-
-    def set_names(self, names, current=None):
-        self.names, self.current = names, current
-        self.refresh()
-
-    def refresh(self):
-        col = BANK_COLS[self.bank]
-        for k, btn in self.btns.items():
-            pad = self.bank * 12 + k
-            name = self.names.get(pad, "")
-            btn.setText(f"{G.pad_label(pad)}  ({PAD_KEYS[k]})\n{name}")
-            on = pad == self.current
-            btn.setStyleSheet(
-                f"QPushButton {{ background: {C['pad_lo'] if name else C['chrome_hi']}; color: "
-                f"{C['body'] if name else C['text_dim']}; border: 2px solid {col if on else (col + '66' if name else C['line'])};"
-                f" border-radius: 5px; font-weight: {'bold' if name else 'normal'}; }}"
-                f"QPushButton:pressed {{ background: {C['pad_hit']}; }}")
-
-
 # ------------------------------------------------------------------ the page
 def bounce_dir():
     base = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation) or os.path.expanduser("~")
     return os.path.join(base, "duncehatOS", "bounces")
+
+
+def card_copies_dir():
+    """Where "Get WAVs from card" puts the WAVs it copies (programs.card_copy reads them)."""
+    base = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation) or os.path.expanduser("~")
+    return os.path.join(base, "duncehatOS", "card copies")
 
 
 def demo_card_dir():
@@ -404,11 +358,114 @@ def write_folder(root, name, files):
     folder = os.path.join(root, name)
     os.makedirs(folder, exist_ok=True)
     for fn, data in files:
-        with open(os.path.join(folder, fn), "wb") as f:
+        path = os.path.join(folder, fn)
+        os.makedirs(os.path.dirname(path), exist_ok=True)          # (the PROGRAMS sidecar: <name>/_duncehat/…)
+        with open(path, "wb") as f:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())                                   # on the card before we give it back
     return folder
+
+
+class _FetchJob(QObject):
+    """'Get WAVs from card', the part that touches the card: find the WAVs (a few folder levels deep), copy the ones
+    wanted that changed since the last copy (index.json: card path, size, mtime). Runs in a thread: no Qt widgets
+    here, only signals (Qt hands them to the main thread)."""
+    progress = Signal(str)
+    finished = Signal(dict)
+
+    def __init__(self, root, want, frames, dest, depth):
+        super().__init__()
+        self.root, self.want, self.frames, self.dest, self.depth = root, want, frames, dest, depth
+
+    def run(self):
+        r = {"copied": 0, "same": 0, "dup": 0, "missing": [], "failed": [], "bytes": 0, "error": None}
+        try:
+            self._run(r)
+        except Exception as err:                       # (never let the thread die silently)
+            r["error"] = str(err)
+        r.setdefault("t_scan", time.time())
+        r["t_copy"] = time.time()
+        self.finished.emit(r)
+
+    def _run(self, r):
+        root = self.root
+        found = {}                                     # NAME (as the MPC names it: 16 chars, any case) -> [paths]
+        self.progress.emit("Get WAVs from card: looking on the card…")
+        for dirpath, dirs, files in os.walk(root):
+            depth = os.path.relpath(dirpath, root).count(os.sep) + (dirpath != root)
+            dirs[:] = [] if depth >= self.depth else sorted(
+                d for d in dirs if not d.startswith((".", "$")) and d.upper() != "SYSTEM VOLUME INFORMATION")
+            for f in files:
+                stem, ext = os.path.splitext(f)
+                if ext.upper() == ".WAV":
+                    found.setdefault(stem[:16].strip().upper(), []).append(os.path.join(dirpath, f))
+        os.makedirs(self.dest, exist_ok=True)
+        try:
+            with open(os.path.join(self.dest, "index.json"), encoding="utf-8") as f:
+                index = json.load(f)
+        except (OSError, ValueError):
+            index = {}
+        todo, seen = [], []                            # seen = (key, copy) of every sample that has a copy now
+        for key, name in sorted(self.want.items()):
+            paths = found.get(key)
+            if not paths:
+                r["missing"].append(name)
+                continue
+            if len(paths) > 1:                         # same name in two folders: the one as long as in memory
+                r["dup"] += 1
+                want_n = self.frames.get(key)
+                paths = sorted(paths, key=lambda p: 0 if want_n is not None and self._frames(p) == want_n else 1)
+            src = paths[0]
+            try:
+                st = os.stat(src)
+            except OSError:
+                r["missing"].append(name)
+                continue
+            old = index.get(key)
+            dst = os.path.join(self.dest, name + ".WAV")
+            if old and old.get("size") == st.st_size and old.get("mtime") == st.st_mtime and os.path.isfile(dst):
+                r["same"] += 1                          # already copied, unchanged on the card
+                seen.append((key, dst))
+                continue
+            todo.append((key, name, src, dst, st))
+        r["t_scan"] = time.time()
+        for k, (key, name, src, dst, st) in enumerate(todo, 1):
+            dt = time.time() - r["t_scan"]
+            rate = f"  ·  {r['bytes'] / 1024 / dt:.0f} KB/s" if dt > 0.5 and r["bytes"] else ""
+            self.progress.emit(f"Get WAVs from card: {k} / {len(todo)}  {name}{rate}")
+            try:
+                shutil.copyfile(src, dst + ".part")
+                os.replace(dst + ".part", dst)
+                index[key] = {"card": os.path.relpath(src, root), "size": st.st_size, "mtime": st.st_mtime}
+                r["bytes"] += st.st_size
+                r["copied"] += 1
+                seen.append((key, dst))
+            except OSError as err:
+                r["failed"].append(f"{name} ({err.strerror or err})")
+        gone = index.get("__missing__", {})          # not on the card, or only with another length than in the
+        for key, name in self.want.items():          # memory (changed on the MPC, not saved): no trip for them next
+            if name in r["missing"]:                 # time while the memory's length stays the same
+                gone[key] = self.frames.get(key)
+            else:
+                gone.pop(key, None)
+        for key, dst in seen:
+            n = self.frames.get(key)
+            if n is not None and self._frames(dst) != n:
+                gone[key] = n
+        index["__missing__"] = gone
+        try:
+            with open(os.path.join(self.dest, "index.json"), "w", encoding="utf-8") as f:
+                json.dump(index, f, indent=1)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _frames(path):
+        try:
+            return PR.wav_info(path)[0]
+        except (OSError, W.WavError):
+            return None
 
 
 RESCAN_MS = 10000                    # LIVE: re-read the MPC's program names this often (only while stopped)
@@ -435,8 +492,9 @@ class SamplePage(QWidget):
         self.player = Player(self)
         self.player.message.connect(self.message)
 
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(12, 8, 12, 8)
+        self.editor = QWidget()                     # the sample editor: chop a WAV into a NEW program (files, bounce)
+        lay = QVBoxLayout(self.editor)
+        lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(6)
 
         # --- row 1: file
@@ -580,52 +638,84 @@ class SamplePage(QWidget):
         bot.addLayout(prog)
         bot.addStretch(1)
 
-        # --- PC / LIVE: what the bottom half works on. PC = chop a WAV into a new program (files, bounce).
-        # LIVE = the programs in the MPC's memory (look at any of them, edit the one its pads play)
-        srow = QHBoxLayout()
+        pc = QWidget()
+        pc.setLayout(bot)
+        lay.addWidget(pc)
+
+        # --- the page (option A, 28 Dec): a program list on the left drives the right side. "+ New from WAV…" =
+        # the sample editor above; a program = the PROGRAMS view (programs.py) of that program in the MPC's memory.
+        # self.bottom keeps the old meaning: 0 = editor ("PC"), 1 = programs ("LIVE"), see set_source.
+        # Option B (the PC / LIVE switch) is still here: self.src_row, hidden. Showing it and hiding the list is
+        # the whole change back (plus a program picker in the programs view).
+        root = QHBoxLayout(self)
+        root.setContentsMargins(12, 8, 12, 8)
+        root.setSpacing(10)
+        side = QVBoxLayout()
+        side.addWidget(self._title("PROGRAMS"))
+        self.prog_list = QListWidget()
+        self.prog_list.setFixedWidth(236)
+        self.prog_list.setToolTip("The programs in the MPC's memory (re-read by itself every few seconds while the "
+                                  "MPC is stopped).\n● = the one its pads play: that one you can edit (LIVE EDIT on). "
+                                  "Others: look only")
+        side.addWidget(self.prog_list, 1)
+        self.list_note = QLabel("")
+        self.list_note.setWordWrap(True)
+        self.list_note.setFixedWidth(236)
+        self.list_note.setStyleSheet(f"color: {C['text_dim']}; font-size: 11px;")
+        side.addWidget(self.list_note)
+        self.src_row = QWidget()                    # option B's PC / LIVE buttons (hidden)
+        srow = QHBoxLayout(self.src_row)
+        srow.setContentsMargins(0, 0, 0, 0)
         self.src_btns = []
         sg = QButtonGroup(self)
-        for k, (text, tip) in enumerate((
-                ("PC", "Chop a WAV into a new program: files on the PC, BOUNCE TO MPC puts them on the card"),
-                ("LIVE  ·  MPC", "The programs in the MPC's memory: look at any of them (read-only),\n"
-                                 "edit the one the MPC's pads play (with LIVE EDIT on)"))):
+        for k, text in enumerate(("PC", "LIVE  ·  MPC")):
             b = QPushButton(text)
             b.setCheckable(True)
-            b.setToolTip(tip)
             sg.addButton(b, k)
             srow.addWidget(b)
             self.src_btns.append(b)
         self.src_btns[0].setChecked(True)
-        self.live_btn = QPushButton("LIVE EDIT")
-        self.live_btn.setCheckable(True)
-        self.live_btn.setToolTip("The same switch as in SEQ + TRACK: on = pad changes go straight into the MPC's "
-                                 "memory\n(not the card: SAVE on the MPC to keep them)")
-        self.live_btn.hide()
-        srow.addSpacing(16)
-        srow.addWidget(self.live_btn)
-        srow.addStretch(1)
-        lay.addLayout(srow)
+        self.src_row.hide()
+        side.addWidget(self.src_row)
+        root.addLayout(side)
         self.bottom = QStackedWidget()
-        pc = QWidget()
-        pc.setLayout(bot)
-        self.livepads = PadPanel(link, tag="seqsp", browse=True)      # own tags ("seq…": link.py only passes those on)
-        self.bottom.addWidget(pc)
-        self.bottom.addWidget(self.livepads)
-        lay.addWidget(self.bottom)
+        self.programs = PR.ProgramsView(link)
+        self.programs.copies_dir = lambda: bounce_dir()          # (looked up at call time: tests swap bounce_dir)
+        self.programs.card_dir = lambda: card_copies_dir()
+        self.programs.fetch.connect(self.fetch_card)
+        self._card_t = QTimer(self, singleShot=True, interval=500)      # (the sample list changes in bursts)
+        self._card_t.timeout.connect(self._update_card_state)
+        self.programs.smap.ready.connect(self._card_t.start)
+        self._fstep = None              # "Get WAVs from card" in progress: "topc" / "copy" / "tompc"
+        self.programs.play_audio = lambda data: self.player.play(data, 0)
+        self.programs.message.connect(self.message)
+        self.programs.logged.connect(self.logged)
+        self.bottom.addWidget(self.editor)
+        self.bottom.addWidget(self.programs)
+        root.addWidget(self.bottom, 1)
+        self.livepads = self.programs.panel         # (the name the rest of the page and the tests use)
+        self.live_btn = self.programs.live_btn
         self.live_maps = ProgMaps(link, tag="seqsm")                  # the program names (slot order)
         self.set_live = None            # duncehat.py: SEQ + TRACK's LIVE EDIT switch (one switch for the whole app)
         self.seq_now = lambda: None     # duncehat.py: the sequence SEQ + TRACK read last (which tracks use what)
+        self._picked = False            # the user clicked a row (no more automatic picks, except after a bounce)
+        self._await = None              # program name bounced: show it once it's in the MPC's memory
+        self._mpc_idx = None            # the MPC's current program (read with each rescan)
+        self._list_sig = None
         sg.idClicked.connect(self.set_source)
+        self.prog_list.itemClicked.connect(self._list_clicked)
         self.live_btn.clicked.connect(self._toggle_live)
         self.live_maps.ready.connect(self._live_programs)
+        link.peek_reply.connect(self._on_idx)
         # the MPC's program list changes behind our back (a LOAD or a bounce loaded on the MPC): re-read the names
-        # every RESCAN_MS while LIVE is shown and the MPC is stopped; set_programs only rebuilds when something changed
+        # every RESCAN_MS while the page is shown and the MPC is stopped; the list only rebuilds when something changed
         self._rescan_t = QTimer(self, interval=RESCAN_MS)
         self._rescan_t.timeout.connect(self._rescan)
         self.livepads.live.status.connect(lambda _t: (self._live_context(), self._live_programs()))
         self.livepads.live.message.connect(self.message)
         self.livepads.live.logged.connect(self.logged)
         link.state_changed.connect(self._sync_live_btn)
+        link.state_changed.connect(self._live_programs)
 
         # --- wiring
         self.fit_btn.clicked.connect(self.wave.fit)
@@ -660,42 +750,85 @@ class SamplePage(QWidget):
         self.hit_snap_cb.toggled.connect(lambda _on: self._auto_chop(self.m_beat))
         self.snap_cb.toggled.connect(lambda _on: self._auto_chop())
 
-        QShortcut(QKeySequence("Space"), self, activated=self.play, context=Qt.WidgetWithChildrenShortcut)
+        ed = lambda f: (lambda: f() if self.bottom.currentIndex() == 0 else None)      # editor-only keys
+        QShortcut(QKeySequence("Space"), self, activated=ed(self.play), context=Qt.WidgetWithChildrenShortcut)
         for k, key in PAD_KEYS.items():
-            QShortcut(QKeySequence(key), self, activated=lambda k=k: self.play_pad(self.pads.bank * 12 + k),
+            QShortcut(QKeySequence(key), self, activated=lambda k=k: self._key_pad(k),
                       context=Qt.WidgetWithChildrenShortcut)
-        QShortcut(QKeySequence("Delete"), self, activated=self.delete_cut, context=Qt.WidgetWithChildrenShortcut)
+        QShortcut(QKeySequence("Delete"), self, activated=ed(self.delete_cut), context=Qt.WidgetWithChildrenShortcut)
         self._refresh()
 
-    # ---- LIVE: the MPC's programs
+    # ---- the program list (left) + the MPC's programs
     def set_source(self, k):
-        """0 = PC (chop, bounce), 1 = LIVE (the MPC's programs)."""
+        """0 = the sample editor (a new program from a WAV), 1 = the PROGRAMS view (a program in the MPC's memory)."""
         self.src_btns[k].setChecked(True)
         self.bottom.setCurrentIndex(k)
-        self.live_btn.setVisible(k == 1)
         self._live_active(k == 1 and self.isVisible())
+        self._mark_row()
 
     def _live_active(self, on):
-        self.livepads.set_active(on)
-        self._rescan_t.start() if on else self._rescan_t.stop()
+        self.programs.set_active(on)
         if on:
-            self.live_maps.reset()                   # programs may have been loaded / deleted on the MPC since
-            self._live_programs()
             self._sync_live_btn()
-            self.livepads._enable()
 
     def showEvent(self, e):
         super().showEvent(e)
+        self._rescan_t.start()
+        self.live_maps.reset()                       # programs may have been loaded / deleted on the MPC since
+        self._live_programs()
         self._live_active(self.bottom.currentIndex() == 1)
 
     def hideEvent(self, e):
+        self._rescan_t.stop()
         self._live_active(False)
         super().hideEvent(e)
 
+    def _list_clicked(self, item):
+        self._picked = True
+        self.pick_row(item.data(Qt.UserRole))
+
+    def pick_row(self, idx):
+        """idx = "new" (the sample editor) or a program slot. The MPC's own program = follow the MPC (editable)."""
+        if idx == "new":
+            self.set_source(0)
+            return
+        mpc = self.livepads.live.mpc_prog if self.livepads.live.mpc_prog is not None else self._mpc_idx
+        self.livepads._pick_program(None if idx == mpc else idx)
+        self.set_source(1)
+
+    def _key_pad(self, k):
+        if self.bottom.currentIndex() == 0:
+            self.play_pad(self.pads.bank * 12 + k)
+        else:
+            self.programs.key_pad(k)
+
+    def _on_idx(self, tag, d):
+        if tag != "seqsi:idx" or d.get("timeout"):
+            return
+        b = bytes(d.get("bytes") or [])
+        if len(b) >= 2:
+            idx = int.from_bytes(b[:2], "little")
+            if idx != self._mpc_idx:
+                self._mpc_idx = idx
+                self._live_programs()
+
+    def _used(self):
+        used = {}
+        for t, tr in sorted(((self.seq_now() or {}).get("tracks") or {}).items()):
+            name = (tr.get("program") or "").strip()
+            if name and name.upper() != "OFF":
+                used.setdefault(name, []).append(t)
+        return used
+
     def _live_programs(self):
-        """Fill LIVE's program box: every program in the MPC's memory + the tracks of SEQ + TRACK's sequence that
+        """Fill the program list: every program in the MPC's memory + the tracks of SEQ + TRACK's sequence that
         use it. Reads nothing while the MPC records (our SysEx would end up in the recording)."""
-        if self.link.recording or self.bottom.currentIndex() != 1:
+        if not self.isVisible():
+            return
+        if not self.link.connected:
+            self._fill_list([], {})
+            return
+        if self.link.recording:
             return
         if not self.live_maps.scanned:
             self.live_maps.scan()                    # ready -> here again
@@ -704,25 +837,78 @@ class SamplePage(QWidget):
         if mpc is not None and mpc not in dict(self.live_maps.programs()):
             self._rescan()                           # the MPC is on a program we don't know yet: read the list again
             return
-        used = {}
-        for t, tr in sorted(((self.seq_now() or {}).get("tracks") or {}).items()):
-            name = (tr.get("program") or "").strip()
-            if name and name.upper() != "OFF":
-                used.setdefault(name, []).append(t)
-        self.livepads.set_programs(self.live_maps.programs(), used)
+        used = self._used()
+        progs = self.live_maps.programs()
+        self.livepads.set_programs(progs, used)      # (hidden box: keeps "browsed program gone -> follow the MPC")
+        self._fill_list(progs, used)
+
+    def _mpc_now(self):
+        live = self.livepads.live
+        return live.mpc_prog if live.mpc_prog is not None else self._mpc_idx
+
+    def _fill_list(self, progs, used):
+        mpc = self._mpc_now()
+        draft = self.prog_name.text().strip() if self.data is not None else ""
+        sig = (tuple(progs), tuple(sorted((k, tuple(v)) for k, v in used.items())), mpc, draft)
+        if sig != self._list_sig:
+            if self._list_sig is not None and sig[0] != self._list_sig[0]:
+                self.programs.program_list_changed()     # programs came / went: so may samples (start / end)
+            self._list_sig = sig
+            L = self.prog_list
+            L.blockSignals(True)
+            L.clear()
+            first = QListWidgetItem(f"✎  New: {draft}  (not on the MPC yet)" if draft else "+  New from WAV…")
+            first.setData(Qt.UserRole, "new")
+            first.setToolTip("Chop a WAV into a new program and bounce it to the MPC")
+            L.addItem(first)
+            for idx, name in progs:
+                tracks = used.get(name.strip(), [])
+                on = ("\n      on " + ", ".join(f"T{t:02d}" for t in tracks)) if tracks else ""
+                it = QListWidgetItem(f"{'●' if idx == mpc else '   '} {idx:02d}  {name}{on}")
+                it.setData(Qt.UserRole, idx)
+                it.setToolTip("The MPC's program (its pads play this one)" if idx == mpc else
+                              "In the MPC's memory, not the one its pads play: look only")
+                L.addItem(it)
+            L.blockSignals(False)
+            self.list_note.setText("" if self.link.connected else "The MPC is not connected: no programs to show.")
+        names = {n.strip().upper(): i for i, n in progs}
+        if self._await and self._await.upper() in names and self.bottom.currentIndex() == 0:
+            name, self._await = self._await, None    # the bounced program is on the MPC now: show it
+            self.pick_row(names[name.upper()])
+            self.message.emit(f"{name} is in the MPC's memory now: showing it")
+        elif not self._picked and self.data is None and mpc is not None and mpc in dict(progs) \
+                and self.bottom.currentIndex() == 0:
+            self.pick_row(mpc)                       # first time here: show the MPC's program
+        self._mark_row()
+
+    def _mark_row(self):
+        """Select the row of what the right side shows."""
+        if self.bottom.currentIndex() == 0:
+            want = "new"
+        else:
+            live = self.livepads.live
+            want = live.view if live.view is not None else self._mpc_now()
+        L = self.prog_list
+        for r in range(L.count()):
+            if L.item(r).data(Qt.UserRole) == want:
+                if L.currentRow() != r:
+                    L.blockSignals(True)
+                    L.setCurrentRow(r)
+                    L.blockSignals(False)
+                return
 
     def _rescan(self):
         """Read the program names again (quietly: not while playing / recording, not while a scan runs)."""
         m = self.live_maps
-        if m.busy or not self.link.connected or self.link.playing or self.link.recording:
+        if m.busy or not self.link.connected or self.link.playing or self.link.recording or not self.isVisible():
             return
-        if self.bottom.currentIndex() != 1 or not self.isVisible():
-            return
+        self.link.peek(PR.PROG_IDX, 2, "seqsi:idx")     # which one the MPC is on (the ● in the list)
         m.reset()
-        m.scan()                                     # ready -> _live_programs -> set_programs (only if changed)
+        m.scan()                                     # ready -> _live_programs -> the list (only if changed)
 
     def _live_context(self):
         live = self.livepads.live
+        self.programs._head()
         if live.prog is None:
             self.livepads.set_context("")
             return
@@ -734,7 +920,7 @@ class SamplePage(QWidget):
                 (" · not used in sequence " + seq["name"].strip() if seq and seq.get("name") else "")
         if live.browsing:
             self.livepads.set_context(f"Looking at program {name} (read-only){where}. The MPC's pads still play "
-                                      f"its own program: pick \"The MPC's program\" to edit that one.", warn=True)
+                                      f"its own program: pick the ● one in the list to edit that.", warn=True)
         else:
             self.livepads.set_context(f"Program {name}: the one the MPC's pads play{where}. "
                                       f"LIVE EDIT on = changes go straight into its memory (SAVE on the MPC to keep them).")
@@ -744,6 +930,8 @@ class SamplePage(QWidget):
             self.set_live(on)
         self._sync_live_btn()
         self.livepads._enable()
+        self.programs._head()
+        self.programs.show_pad()                     # the trim controls (LIVE EDIT sends no signal: HW 28 Dec)
 
     def _sync_live_btn(self):
         on = bool(self.link.allow_writes)
@@ -787,6 +975,8 @@ class SamplePage(QWidget):
             return False
         data, notes = W.for_mpc(data, rate)
         self.set_sample(data, os.path.splitext(os.path.basename(path))[0], notes)
+        self._picked = True
+        self.set_source(0)
         return True
 
     def set_sample(self, data, name, notes=()):
@@ -904,6 +1094,8 @@ class SamplePage(QWidget):
                               + (f"<br><span style='color:{C['danger']}'>{lost} slice(s) past D12 are left out "
                                  f"(start at an earlier bank)</span>" if lost else ""))
         self.wave.update()
+        if hasattr(self, "prog_list"):
+            self._fill_list(self.live_maps.programs() if self.link.connected else [], self._used())
 
     def can_bounce(self):
         if self.data is None:
@@ -957,6 +1149,15 @@ class SamplePage(QWidget):
         out.append((self.prog_name.text().strip() + ".PGM", G.build(pads)))
         return out
 
+    def _sidecar(self):
+        """The whole break + where each slice came from, for the PROGRAMS view's waveform (programs.sidecar)."""
+        if self.data is None:
+            return []
+        names, st = self.sample_names(), self.wave.starts
+        sl = [(nm, self.pad_of(i), st[i], st[i + 1] if i + 1 < len(st) else len(self.data))
+              for i, nm in enumerate(names) if self.pad_of(i) is not None]
+        return PR.sidecar(self.data, sl, self.src_name)
+
     def save_dialog(self):
         root = QFileDialog.getExistingDirectory(self, "Save the program folder in…")
         if root:
@@ -983,10 +1184,11 @@ class SamplePage(QWidget):
         self._bfiles = self.files()
         self._bnote = None              # set when the card write was skipped / failed (the card still goes back)
         try:
-            write_folder(bounce_dir(), name, self._bfiles)
+            write_folder(bounce_dir(), name, self._bfiles + self._sidecar())   # (+ the break: local copy only)
         except OSError as err:
             self.message.emit(f"Bounce: couldn't save the local copy: {err}")
             return
+        self._await = name               # once the MPC has loaded it, the list shows it (see _fill_list)
         L = self.link
         if not L.connected or not getattr(L, "usb_ops", False):
             why = ("the MPC is not connected" if not L.connected else
@@ -1003,9 +1205,12 @@ class SamplePage(QWidget):
             self._write_card()
         else:
             self.message.emit("Bounce: card → PC…")
-            self.usb.click()
+            self.usb.click("pc")
 
     def _usb_changed(self):
+        if self._fstep:
+            self._fetch_usb()
+            return
         if not self._bstep or self.usb.busy:
             return
         if self._bstep == "topc":
@@ -1028,6 +1233,179 @@ class SamplePage(QWidget):
                 self._bounce_end("Bounce: the files are on the card, but the MPC doesn't have it back yet: close "
                                  "anything that has the drive open and click Card → MPC")
 
+    # ---- "Get WAVs from card": Card → PC, copy the WAVs of the samples in the MPC's memory, Card → MPC
+    FETCH_DEPTH = 4                     # folder levels searched on the card
+
+    def fetch_card(self, force=None):
+        """force = look on the card even when every sample has a copy here (Shift+click; None = read Shift)."""
+        L = self.link
+        if self._bstep or self._fstep:
+            self.message.emit("Get WAVs from card: the card is busy (a bounce or a fetch is running)")
+            return
+        if not L.connected or not getattr(L, "usb_ops", False):
+            self.message.emit("Get WAVs from card: " + ("the MPC is not connected" if not L.connected else
+                              f"Card → PC needs MIDI Screen v17 on the MPC (it runs v{L.version})"))
+            return
+        if L.playing or L.recording:
+            self.message.emit("Get WAVs from card: stop the MPC first (while its card is on the PC it can't play)")
+            return
+        if self.usb.busy:
+            self.message.emit("Get WAVs from card: the USB button is busy, try again in a moment")
+            return
+        want = self.programs.wanted()
+        if not want:
+            self.message.emit("Get WAVs from card: no samples in the MPC's memory to look for (yet: wait for the "
+                              "sample list to be read)")
+            return
+        if force is None:
+            force = bool(QApplication.keyboardModifiers() & Qt.ShiftModifier)
+        self._fwant = want if force else self._still_needed(want)
+        if not self._fwant:                          # nothing to get: no card trip at all (Rufus 28 Dec)
+            self.message.emit(f"All {len(want)} samples are already on this PC: nothing to get from the card "
+                              f"(Shift+click = look anyway)")
+            self.programs.flash_card_btn("✓ All here")
+            self.programs.set_card_state(len(want), len(want))
+            return
+        self._fstep = "topc"
+        self._ft = {"start": time.time()}           # when each part ended (the summary says where the time went)
+        self._fbytes = 0
+        self.programs.set_fetching(True)
+        if self.usb.on and (self.usb.drive or self.link.demo):
+            self._fetch_scan()
+        else:
+            self.message.emit("Get WAVs from card: card → PC…")
+            self.usb.click("pc")
+
+    def _still_needed(self, want):
+        """The samples worth a card trip: no copy on this PC with the length the MPC's memory has, and not looked
+        for in vain last time at that same length."""
+        have = {}                                    # NAME -> path of a WAV on this PC (bounce copies + card copies)
+        for root in (bounce_dir(), card_copies_dir()):
+            try:
+                tops = [root] + [os.path.join(root, d) for d in os.listdir(root)
+                                 if os.path.isdir(os.path.join(root, d)) and not d.startswith("_")]
+            except OSError:
+                continue
+            for folder in tops:
+                try:
+                    for f in os.listdir(folder):
+                        stem, ext = os.path.splitext(f)
+                        if ext.upper() == ".WAV":
+                            have.setdefault(stem[:16].strip().upper(), os.path.join(folder, f))
+                except OSError:
+                    pass
+        try:
+            with open(os.path.join(card_copies_dir(), "index.json"), encoding="utf-8") as f:
+                missing = json.load(f).get("__missing__", {})
+        except (OSError, ValueError, AttributeError):
+            missing = {}
+        need = {}
+        for key, name in want.items():
+            smp = self.programs.smap.get(name)
+            frames = smp["frames"] if smp else None
+            path = have.get(key)
+            if path and (frames is None or self._frames_of(path) == frames):
+                continue                             # a copy with the memory's length
+            if key in missing and missing[key] == frames:
+                continue                             # not on the card last time, nothing changed since
+            need[key] = name
+        return need
+
+    @staticmethod
+    def _frames_of(path):
+        try:
+            return PR.wav_info(path)[0]
+        except (OSError, W.WavError):
+            return None
+
+    def _fetch_usb(self):
+        if self.usb.busy:
+            return
+        if self._fstep == "topc":
+            if self.usb.on and (self.usb.drive or self.link.demo):
+                self._fetch_scan()
+            else:
+                self._fetch_end("Get WAVs from card stopped: the card didn't come to the PC (see the message before "
+                                "this)")
+        elif self._fstep == "tompc":
+            if not self.usb.on:
+                self._fetch_end(self._fnote, log=True)
+            else:
+                self._fetch_end("Get WAVs from card: copied, but the MPC doesn't have its card back yet: close "
+                                "anything that has the drive open and click Card → MPC")
+
+    def _fetch_scan(self):
+        """Card is on the PC: search + copy in a BACKGROUND THREAD. On the main thread a slow card (the MPC's USB,
+        plus Explorer reading every WAV on a new drive) froze the window: 'Not responding' (HW 28 Dec)."""
+        self._ft["pc"] = time.time()
+        self._fstep = "copy"
+        frames = {}
+        for key in self._fwant:
+            smp = self.programs.smap.get(key)
+            if smp:
+                frames[key] = smp["frames"]
+        self._fjob = _FetchJob(self._card_root(), dict(self._fwant), frames, card_copies_dir(), self.FETCH_DEPTH)
+        self._fjob.progress.connect(self.message)
+        self._fjob.finished.connect(self._fetch_copied)
+        threading.Thread(target=self._fjob.run, daemon=True, name="card-copy").start()
+
+    def _fetch_copied(self, r):
+        """Back on the main thread: the job's result -> the summary, then the card goes back."""
+        self._fjob = None
+        self._ft["scan"], self._ft["copy"] = r["t_scan"], r["t_copy"]
+        self._fbytes = r["bytes"]
+        if r.get("error"):
+            self._fetch_give_back(f"Get WAVs from card: couldn't read the card ({r['error']}). Card back to the MPC")
+            return
+        miss, n = r["missing"], r["copied"]
+        self._fgot = n
+        text = (f"Got {n} WAV{'s' if n != 1 else ''} from the card" + (f", {r['same']} already here" if r["same"] else "")
+                + (f" · not on the card: {', '.join(miss[:6])}{' …' if len(miss) > 6 else ''}" if miss else "")
+                + (f" · {r['dup']} name(s) in more than one folder" if r["dup"] else "")
+                + (f" · {len(r['failed'])} couldn't be copied: {', '.join(r['failed'][:3])}" if r["failed"] else ""))
+        self._fetch_give_back(text)
+
+    def _fetch_give_back(self, text):
+        self._fnote = text
+        self._fstep = "tompc"
+        self.message.emit(text + " · card → MPC…")
+        self.usb.click("mpc")
+
+    def _fetch_times(self):
+        """'card → PC 9 s · search 1 s · copy 3 s (1.2 MB, 410 KB/s) · card → MPC 6 s' (the parts that happened)."""
+        t, out = self._ft, []
+        t["end"] = time.time()
+        if "pc" in t:
+            out.append(f"card → PC {t['pc'] - t['start']:.0f} s")
+        if "scan" in t:
+            out.append(f"search {t['scan'] - t['pc']:.1f} s")
+        if "copy" in t:
+            dt = t["copy"] - t["scan"]
+            mb = self._fbytes / 1048576
+            out.append(f"copy {dt:.1f} s ({mb:.1f} MB" + (f", {self._fbytes / 1024 / dt:.0f} KB/s)" if dt > 0.05 else ")"))
+            out.append(f"card → MPC {t['end'] - t['copy']:.0f} s")
+        return " · ".join(out)
+
+    def _fetch_end(self, text, log=False):
+        if getattr(self, "_ft", None):
+            text += f"  [{self._fetch_times()}]"
+        self._fstep = None
+        self.message.emit(text)
+        if log:
+            self.logged.emit(text)
+        self.programs.set_fetching(False)
+        got = getattr(self, "_fgot", None)
+        self.programs.flash_card_btn(f"✓ Got {got}" if log and got is not None else "✗ See status line")
+        self._update_card_state()
+
+    def _update_card_state(self):
+        """The 'N / M WAVs' counter next to the button (after the sample list is read and after a fetch)."""
+        want = self.programs.wanted() if self.programs.smap.done else {}
+        if want:
+            self.programs.set_card_state(len(want) - len(self._still_needed(want)), len(want))
+        else:
+            self.programs.set_card_state(0, 0)
+
     def _card_root(self):
         if self.link.demo:
             os.makedirs(demo_card_dir(), exist_ok=True)
@@ -1042,7 +1420,7 @@ class SamplePage(QWidget):
             self._bstep = "tompc"
             self._bnote = f"Bounce: nothing written (you kept the card's folder {name}). Card is back on the MPC"
             self.message.emit("Bounce: not replaced. Giving the card back to the MPC…")
-            self.usb.click()
+            self.usb.click("mpc")
             return
         try:
             write_folder(root, name, self._bfiles)
@@ -1050,11 +1428,11 @@ class SamplePage(QWidget):
             self._bstep = "tompc"
             self._bnote = f"Bounce: writing to the card failed ({err}). Card is back on the MPC; files in {bounce_dir()}"
             self.message.emit(f"Bounce: writing to the card failed ({err}). Giving the card back…")
-            self.usb.click()
+            self.usb.click("mpc")
             return
         self._bstep = "tompc"
         self.message.emit(f"Bounce: written to {root[:2] if not self.link.demo else 'the demo card'}, card → MPC…")
-        self.usb.click()
+        self.usb.click("mpc")
 
     def _ask_replace(self, name):
         r = QMessageBox.question(self, "Replace?", f"The card already has a folder {name}.\n"

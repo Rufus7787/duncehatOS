@@ -3,15 +3,15 @@ test_prog_browse.py - SAMPLE + PROG's LIVE side: the MPC's programs, against the
 
     python test_prog_browse.py
 
-Checks:
-    1. PC / LIVE switch: LIVE shows the pad panel with a program box = every program in the MPC's memory;
-       its LIVE EDIT button is the app's one switch (SEQ + TRACK's)
+Checks (since 28 Dec: a program LIST on the left instead of the PC / LIVE switch + program box):
+    1. the list = "+ New from WAV…" + every program in the MPC's memory, ● on the MPC's own one, which the page
+       shows by itself the first time; the LIVE EDIT button is the app's one switch (SEQ + TRACK's)
     2. picking another program shows ITS pads (sample names, settings from its own slot), read-only: controls
        off, a write is refused and nothing changes in the MPC's memory, even with LIVE EDIT on; the context
        line says so. SEQ + TRACK's pad panel is not dragged along (own reply tags) and has no program box
     3. "The MPC's program" = back to the program the pads play: editable, a change lands in the MPC's memory
-    4. PC again / another page: LIVE stops reading the MPC
-    5. a program loaded on the MPC later shows up in the box by itself (re-read every RESCAN_MS), pick kept
+    4. "+ New from WAV…" / another page: the programs view stops reading the MPC
+    5. a program loaded on the MPC later shows up in the list by itself (re-read every RESCAN_MS), pick kept
 """
 import os
 import sys
@@ -20,7 +20,7 @@ import time
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from PySide6.QtCore import QStandardPaths
+from PySide6.QtCore import QStandardPaths, Qt
 from PySide6.QtWidgets import QApplication
 
 QStandardPaths.setTestModeEnabled(True)
@@ -83,45 +83,63 @@ mpc.prog[o:o + 16] = b"OTHER_KICK".ljust(16, b"\0")
 mpc.prog[o + PE.FIELDS["attack"][1]] = 77
 attack0 = PE.HEAD + PE.FIELDS["attack"][1]           # A01's attack in program #0 (Demo_Kit)
 
-# ---- 1. PC / LIVE
-assert page.bottom.currentIndex() == 0 and not page.live_btn.isVisible() and not live.active
-page.src_btns[1].click()
-assert page.bottom.currentIndex() == 1 and page.live_btn.isVisible() and live.active
-wait(lambda: pads.prog_box.findData(idx) >= 0, 15, "Other_Kit in the program box")
+def rows():
+    return [page.prog_list.item(r).text() for r in range(page.prog_list.count())]
+
+
+def row_of(data):
+    for r in range(page.prog_list.count()):
+        if page.prog_list.item(r).data(Qt.UserRole) == data:
+            return page.prog_list.item(r)
+    raise AssertionError(f"no row for {data}: {rows()}")
+
+
+def click_row(data):
+    it = row_of(data)
+    page.prog_list.setCurrentItem(it)
+    page.prog_list.itemClicked.emit(it)
+
+
+# ---- 1. the list
+page._rescan_t.setInterval(200)                      # (10 s in the app)
+wait(lambda: any("Other_Kit" in t for t in rows()), 15, "Other_Kit in the list")
+wait(lambda: page.bottom.currentIndex() == 1 and live.active, 10, "the MPC's program shown by itself")
 wait(lambda: live.rec is not None and live.prog == 0, 15, "the MPC's program read")
-items = [pads.prog_box.itemText(i) for i in range(pads.prog_box.count())]
-assert items[0] == "The MPC's program" and items[1].startswith("#00  Demo_Kit") \
-    and items[2].startswith(f"#{idx:02d}  Other_Kit"), items
+items = rows()
+assert items[0] == "+  New from WAV…" and items[1].startswith("● 00  Demo_Kit") \
+    and items[2].startswith(f"    {idx:02d}  Other_Kit"), items
+assert page.prog_list.currentItem().data(Qt.UserRole) == 0
 assert "the one the MPC's pads play" in pads.context.text(), pads.context.text()
-assert not L.allow_writes and page.live_btn.text() == "LIVE EDIT  OFF"
+assert page.live_btn.isVisible() and not L.allow_writes and page.live_btn.text() == "LIVE EDIT  OFF"
 page.live_btn.click()
 assert L.allow_writes and page.live_btn.isChecked() and page.live_btn.text() == "LIVE EDIT  ON"
 assert all(w.isEnabled() for w in pads.ctrl.values())
-print(f"ok  1. LIVE: program box {items}; LIVE EDIT button = the app's switch (on)")
+print(f"ok  1. list {items}; MPC's program shown first; LIVE EDIT button = the app's switch (on)")
 
 # ---- 2. look at Other_Kit: read-only
 seq_prog = win.seqpage.pads.live.prog
 mine_a01 = live._names[0]
-pads.prog_box.setCurrentIndex(pads.prog_box.findData(idx))
+click_row(idx)
 wait(lambda: live.prog == idx and live.rec is not None, 15, "Other_Kit read")
 assert live.browsing and live.prog_name == "Other_Kit"
 assert live.rec["names"][0] == "OTHER_KICK" and live.rec["attack"] == 77, live.rec
-assert "OTHER_K" in pads.pad_btns[0].text(), pads.pad_btns[0].text()
+wait(lambda: page.programs.grid.names.get(0) == "OTHER_KICK", 10, "big pad A01 = OTHER_KICK")
 assert not any(w.isEnabled() for w in pads.ctrl.values())
 assert "Looking at program Other_Kit (read-only)" in pads.context.text(), pads.context.text()
+assert "read-only" in page.programs.badge.text()
 before = bytes(mpc.prog)
 assert live.write("attack", 0, 10) is False
 settle(0.5)
 assert bytes(mpc.prog) == before, "browsing wrote into the MPC"
 assert win.seqpage.pads.live.prog == seq_prog, "SEQ + TRACK's panel followed SAMPLE + PROG's reads"
-assert win.seqpage.pads.prog_box.isHidden()
+assert win.seqpage.pads.prog_box.isHidden() and pads.prog_box.isHidden()
 print("ok  2. Other_Kit: A01 = OTHER_KICK, attack 77, controls off, write refused, MPC memory unchanged; "
-      "SEQ + TRACK's panel untouched, no program box there")
+      "SEQ + TRACK's panel untouched")
 
 # ---- 3. back to the MPC's program: editable
-pads.prog_box.setCurrentIndex(0)
+click_row(0)
 wait(lambda: live.prog == 0 and live.rec is not None and live._names[0] == mine_a01, 15, "Demo_Kit read again")
-assert not live.browsing and all(w.isEnabled() for w in pads.ctrl.values())
+assert live.view is None and not live.browsing and all(w.isEnabled() for w in pads.ctrl.values())
 old = mpc.prog[attack0]
 assert live.write("attack", 0, 33)
 wait(lambda: mpc.prog[attack0] == 33 and live._w is None, 10, "attack written")
@@ -130,25 +148,23 @@ wait(lambda: mpc.prog[attack0] == old and live._w is None, 10, "attack back")
 print(f"ok  3. back to Demo_Kit (A01 = '{mine_a01}'): attack 33 written into the MPC and back to {old}")
 
 # ---- 5. a program loaded on the MPC later (a LOAD or a bounce) shows up by itself
-page._rescan_t.setInterval(200)                      # (10 s in the app)
 mpc.add_program("New_Kit", P.DEFAULT_NOTES)
-wait(lambda: any("New_Kit" in pads.prog_box.itemText(i) for i in range(pads.prog_box.count())), 15,
-     "New_Kit in the program box without reopening LIVE")
-assert pads.prog_box.currentIndex() == 0, "the rescan changed the picked program"
-n = pads.prog_box.count()
+wait(lambda: any("New_Kit" in t for t in rows()), 15, "New_Kit in the list without reopening the page")
+assert page.prog_list.currentItem().data(Qt.UserRole) == 0, "the rescan changed the picked program"
+n = page.prog_list.count()
 settle(1.0)
-assert pads.prog_box.count() == n, "the list grew or shrank with nothing new on the MPC"
-print(f"ok  5. New_Kit loaded on the MPC: in the program box after a rescan, pick kept, {n - 1} programs")
+assert page.prog_list.count() == n, "the list grew or shrank with nothing new on the MPC"
+print(f"ok  5. New_Kit loaded on the MPC: in the list after a rescan, pick kept, {n - 1} programs")
 
-# ---- 4. PC again, another page
-page.src_btns[0].click()
-assert page.bottom.currentIndex() == 0 and not live.active and not page.live_btn.isVisible()
-page.src_btns[1].click()
+# ---- 4. the editor, another page
+click_row("new")
+assert page.bottom.currentIndex() == 0 and not live.active
+click_row(0)
 assert live.active
 win.set_mode(1)
 assert not live.active
 win.seqpage._set_live(False)
-print("ok  4. PC / another page: LIVE stops reading the MPC")
+print("ok  4. editor / another page: the programs view stops reading the MPC")
 page.shutdown()
 win.close()
 print("ALL OK")

@@ -185,10 +185,12 @@ class ProgLive(QObject):
 
     def _read_record(self):
         self._step, self._buf = "rec", b""
+        self._rpad = self.pad                 # the pad this read is for (a click can change self.pad meanwhile)
+        self._again = False
         self._peek_more()
 
     def _peek_more(self):
-        a = self.pad_addr(self.pad) + len(self._buf)
+        a = self.pad_addr(self._rpad) + len(self._buf)
         self.link.peek(a, min(32, PAD_SIZE - len(self._buf)), f"{self.tag}:rec")
 
     def _on_reply(self, tag, d):
@@ -230,8 +232,11 @@ class ProgLive(QObject):
                 self._again = False
                 self._read_record()
                 return
-            self.link.peek(self.base + PAD_TO_NOTE + self.pad, 1, f"{self.tag}:note")
+            self.link.peek(self.base + PAD_TO_NOTE + self._rpad, 1, f"{self.tag}:note")
         elif what == "note":
+            if self._again or self._rpad != self.pad:  # another pad was clicked during this last step (HW 28 Dec:
+                self._read_record()                    # A05 showed A06's values): read the new one, show nothing
+                return
             self._step = None
             if (self.mpc_prog if self.view is None else self.view) != self.prog:
                 self.refresh()                # another program was picked while we were reading this one
@@ -354,8 +359,10 @@ TUNE_MAX_W = 130              # the Tune box: room for "-36.00 st", not the whol
 class PadPanel(QWidget):
     pad_chosen = Signal(int)
 
-    def __init__(self, link, parent=None, tag="seqp", browse=False):
-        """browse = a program box above the pads (look at any program in the MPC's memory; SAMPLE + PROG's LIVE)."""
+    def __init__(self, link, parent=None, tag="seqp", browse=False, grid=True):
+        """browse = a program box above the pads (look at any program in the MPC's memory).
+        grid = False: no 48 pad buttons, the settings under the title (the PROGRAMS view has its own pads,
+        programs.py; the buttons still exist, hidden, so select_pad works the same)."""
         super().__init__(parent)
         self.link = link
         self.live = ProgLive(link, tag)
@@ -367,14 +374,14 @@ class PadPanel(QWidget):
         self.debounce.setInterval(120)
         self.debounce.timeout.connect(self._flush)
 
-        root = QHBoxLayout(self)
+        root = QHBoxLayout(self) if grid else QVBoxLayout(self)
         root.setContentsMargins(8, 6, 8, 6)
         root.setSpacing(10)
 
         # left: pad picker (4 banks x 12)
         left = QVBoxLayout()
         top = QHBoxLayout()
-        h = QLabel("PADS")
+        h = QLabel("PADS" if grid else "PAD")
         h.setObjectName("h")
         self.title = QLabel("—")
         self.title.setStyleSheet("font-weight: bold;")
@@ -403,8 +410,8 @@ class PadPanel(QWidget):
         self.context = QLabel("")                 # whose program this is (set by the SEQ + TRACK page)
         self.context.setWordWrap(True)
         left.addWidget(self.context)
-        grid = QGridLayout()
-        grid.setSpacing(3)
+        pgrid = QGridLayout()
+        pgrid.setSpacing(3)
         self.pad_btns = []
         self.group = QButtonGroup(self)
         self.group.setExclusive(True)
@@ -417,9 +424,11 @@ class PadPanel(QWidget):
                             f"QPushButton:checked {{ background: #2e2a18; border-color: {C['accent']}; }}")
             b.clicked.connect(lambda _=False, p=p: self.select_pad(p))
             self.group.addButton(b)
-            grid.addWidget(b, p // 12, p % 12)
+            pgrid.addWidget(b, p // 12, p % 12)
             self.pad_btns.append(b)
-        left.addLayout(grid)
+            if not grid:
+                b.hide()                          # (hide only: setVisible(True) on a parentless button = a window)
+        left.addLayout(pgrid)
         root.addLayout(left)
 
         # right: layer buttons + settings
@@ -490,7 +499,9 @@ class PadPanel(QWidget):
         form.setColumnStretch(1, 100)            # the sliders grow up to SLIDER_MAX_W, then the gap before the
         form.setColumnStretch(3, 1)              # dropdowns takes the rest (they stay on the right)
         right.addLayout(form)
-        root.addLayout(right, 1)
+        root.addLayout(right, 1 if grid else 0)
+        if not grid:
+            root.addStretch(1)                    # (under the title: packed at the top, not spread over a tall window)
 
         L = self.live
         L.loaded.connect(self._loaded)

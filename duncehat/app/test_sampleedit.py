@@ -236,9 +236,17 @@ page.message.connect(said.append)
 page.bounce()
 wait(lambda: page._bstep is None, "bounce finished", 20)
 folder = os.path.join(tmp, "card", "BRK1")
+assert os.path.isdir(folder), said[-5:]
 names = sorted(os.listdir(folder))
 assert names == ["BRK1.PGM"] + [f"BRK1_{i:02d}.WAV" for i in range(1, 9)], names
-assert sorted(os.listdir(os.path.join(tmp, "bounces", "BRK1"))) == names, "local copy"
+assert sorted(os.listdir(os.path.join(tmp, "bounces", "BRK1"))) == names + ["_duncehat"], "local copy"
+import json                                                         # noqa: E402
+side = json.load(open(os.path.join(tmp, "bounces", "BRK1", "_duncehat", "cuts.json")))   # the break, for PROGRAMS
+assert side["source"] == "Amen break" and [s_["name"] for s_ in side["slices"]] == [f"BRK1_{i:02d}" for i in range(1, 9)]
+assert [s_["start"] for s_ in side["slices"]] == list(wv.starts) and side["slices"][2]["end"] == wv.starts[3]
+assert len(W.read_wav(os.path.join(tmp, "bounces", "BRK1", "_duncehat", "source.wav"))[0]) == len(page.data)
+assert "_duncehat" not in os.listdir(folder), "the sidecar went onto the card"
+assert page._await == "BRK1"
 pads = G.read(open(os.path.join(folder, "BRK1.PGM"), "rb").read())
 assert [p_[0] for p_ in pads[:9]] == [f"BRK1_{i:02d}" for i in range(1, 9)] + [""]
 a, r = W.read_wav(os.path.join(folder, "BRK1_03.WAV"))

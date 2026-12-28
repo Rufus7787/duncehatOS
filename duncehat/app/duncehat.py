@@ -824,7 +824,25 @@ def remember_view(page):
     page.all48_btn.toggled.connect(save)
 
 
+def _crash_log():
+    """A crash inside Qt (no Python traceback, the window just goes) writes the Python stack of every thread to
+    Documents/duncehatOS/crash.log (HW 28 Dec: the app closed silently)."""
+    import faulthandler
+    try:
+        folder = os.path.join(os.path.expanduser("~"), "Documents", "duncehatOS")
+        os.makedirs(folder, exist_ok=True)
+        f = open(os.path.join(folder, "crash.log"), "a", encoding="utf-8")
+        f.write(f"\n--- app started {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+        f.flush()
+        faulthandler.enable(file=f, all_threads=True)
+        return f
+    except OSError:
+        faulthandler.enable()                     # (the console, then)
+        return None
+
+
 def main():
+    _crash_file = _crash_log()                    # noqa: F841 (kept open for the whole run)
     app = QApplication(sys.argv)
     app.setApplicationName(APP)
     skin = skins.pick(sys.argv)                   # None = Original; --skin NAME tries one without saving it
