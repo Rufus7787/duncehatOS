@@ -203,6 +203,23 @@ wv.wheelEvent(QWheelEvent(QPointF(300, 100), wv.mapToGlobal(QPointF(300, 100)), 
 assert wv.v1 - wv.v0 < len(brk) * 0.7
 page.do_chop()                                                     # back to the 8 hits
 assert len(wv.starts) == 8
+# auto chop: the BPM guess on load left the mode on Hits; a new slice count picks Equal and chops by itself
+assert page.mode.checkedId() == 0
+page.n_slices.setValue(4)
+assert page.m_equal.isChecked()
+wait(lambda: len(wv.starts) == 4, "auto chop into 4 equal slices")
+page.bpm.setValue(150)
+assert page.m_beat.isChecked()
+wait(lambda: len(wv.starts) == 5, "auto chop on the 150 BPM grid")     # 2 s break at 150 BPM: 5 beats
+page.m_hits.click()
+wait(lambda: len(wv.starts) == 8, "auto chop back to the 8 hits")
+# stereo view: the test break is stereo, so the box is on; two lanes (L, R), one for a mono sample
+assert page.stereo_cb.isEnabled() and len(wv.lanes()) == 1
+page.stereo_cb.setChecked(True)
+L = wv.lanes()
+assert len(L) == 2 and np.array_equal(L[1], page.data[:, 1]) and not np.allclose(L[1], wv.mono)   # R, not the mix
+wv.grab()                                                          # paints both lanes without an error
+page.stereo_cb.setChecked(False)
 page.prog_name.setFocus()
 page.prog_name.selectAll()
 QTest.keyClicks(page.prog_name, "ZXBRK")
@@ -211,7 +228,7 @@ assert page.prog_name.text() == "ZXBRK", page.prog_name.text()
 page.prog_name.setText("BRK1")
 page.prefix.setText("BRK1")
 print("ok  4. page: 8 slices on A01-A08, bank B / D, add / remove / move cuts with the mouse, Del, zoom, "
-      "typing in the name box")
+      "typing in the name box, auto chop, stereo view")
 
 # ---- 5. bounce on the virtual MPC
 said = []

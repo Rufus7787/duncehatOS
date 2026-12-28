@@ -314,6 +314,8 @@ class MainWindow(QMainWindow):
 
         # --- SAMPLE + PROG page: chop a sample, slices on pads, bounce a program to the card (sampleedit.py)
         self.samplepage = SamplePage(self.link, self.usb)
+        self.samplepage.set_live = self.seqpage._set_live      # one LIVE EDIT switch for the whole app
+        self.samplepage.seq_now = lambda: self.seqpage.live.seq   # LIVE: which tracks use a program
         self.stack.addWidget(self.samplepage)
 
         # --- DAW page (parked: only with --daw)
@@ -364,6 +366,13 @@ class MainWindow(QMainWindow):
         rl.setContentsMargins(0, 0, 0, 0)
         rl.setSpacing(0)
         rl.addWidget(top)
+        # --- "Clear memory" banner: hidden unless the MPC shows a screen where DO IT wipes sample memory
+        #     (and MIDI Screen with it), or the MPC stopped answering (link.wipe_warning / Link.link_lost)
+        self.wipe_banner = QLabel("")
+        self.wipe_banner.setWordWrap(True)
+        self.wipe_banner.setStyleSheet(f"background: {C['danger']}; color: white; font-weight: bold; padding: 6px 12px;")
+        self.wipe_banner.hide()
+        rl.addWidget(self.wipe_banner)
         rl.addWidget(self.remote)
         rl.addWidget(self.stack, 1)
         rl.addWidget(bottom)
@@ -380,6 +389,9 @@ class MainWindow(QMainWindow):
         L.lcd_unknown.connect(lambda c: self.say(
             f"MPC screen: character code 0x{c:02X} is not known yet (shown as ?)"))
         L.state_changed.connect(self._bank_follow)
+        L.wipe_risk.connect(self._show_wipe_banner)
+        L.link_lost.connect(self._show_wipe_banner)
+        L.confirm_doit = self._confirm_doit
         for w in (self.panel, self.seqpage, self.synthpage, self.gridpage, self.history, self.samplepage):
             sig = getattr(w, "status_msg", None) or getattr(w, "message", None)
             if sig:
@@ -530,6 +542,40 @@ class MainWindow(QMainWindow):
 
     def _midi_in_off(self):
         self.midi_in_l.setStyleSheet(f"color: {C['text_dim']};")
+
+    # ---- "Clear memory" guard (see link.wipe_warning)
+    REBOOT_ADDON = "To bring it back, on the MPC: LOAD → Sample → MIDISCR.WAV (card root) → DO IT, no pad."
+
+    def _show_wipe_banner(self, *_):
+        """One banner, two cases. The MPC stopped answering beats the warning: a wiped MIDI Screen leaves the LCD
+        mirror frozen on the last screen it sent, which may well be the warning screen itself."""
+        L = self.link
+        if L.lost:
+            if time.time() - L.wipe_seen_at < 120:
+                text = "⚠ The MPC stopped answering after a Clear memory screen: MIDI Screen was probably wiped. "
+            else:
+                text = ("⚠ The MPC stopped answering. If you just loaded with Clear memory: YES, MIDI Screen is "
+                        "gone (otherwise: cable, MIDI port, MPC off?). ")
+            text += self.REBOOT_ADDON
+        elif L.wipe_reason:
+            text = (f"⚠ MPC screen: {L.wipe_reason}. DO IT now clears ALL programs and samples, MIDI Screen too "
+                    "(the app goes silent). Set it to NO or press CANCEL. Pressing DO IT anyway? "
+                    "Afterwards: LOAD → Sample → MIDISCR.WAV → DO IT.")
+        else:
+            self.wipe_banner.hide()
+            return
+        self.wipe_banner.setText(text)
+        self.wipe_banner.show()
+
+    def _confirm_doit(self, reason):
+        """The app's own DO IT (panel, top strip, keyboard, MCP) on a wipe screen: ask first. No = nothing sent."""
+        box = QMessageBox(QMessageBox.Warning, APP,
+                          f"The MPC shows \"{reason}\".\n\nDO IT now clears all programs and samples on the MPC, "
+                          "and MIDI Screen with them: the app loses the MPC until you load MIDISCR.WAV again "
+                          "(LOAD → Sample → MIDISCR.WAV → DO IT).\n\nSend DO IT anyway?",
+                          QMessageBox.Yes | QMessageBox.No, self)
+        box.setDefaultButton(QMessageBox.No)
+        return box.exec() == QMessageBox.Yes
 
     def on_status(self, text, state):
         self.status.setText(text)

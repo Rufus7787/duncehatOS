@@ -1963,9 +1963,10 @@ class ProgMaps(QObject):
     MAX_PROGS = 64                        # safety cap for the name scan
     EMPTY_STOP = 2                        # stop the scan after this many empty slots in a row
 
-    def __init__(self, link):
+    def __init__(self, link, tag="seqm"):
         super().__init__()
         self.link = link
+        self.tag = tag                    # reply tag prefix (one per instance, see ProgLive)
         self.reset()
         link.peek_reply.connect(self._on_reply)
 
@@ -2009,27 +2010,30 @@ class ProgMaps(QObject):
             self._ask_name()
 
     def _ask_name(self):
-        self.link.peek(P.PROG_BASE + self.i * P.PROG_STRIDE + 4, 16, "seqm:name")
+        self.link.peek(P.PROG_BASE + self.i * P.PROG_STRIDE + 4, 16, f"{self.tag}:name{self.i}")   # slot in the tag, see _on_reply
 
     def _next_map(self):
         while self.need:
             name = self.need.pop()
             if name in self.index:                       # (a name the MPC doesn't have: stays on the fallback)
                 self.cur, self.buf = name, b""
-                self.link.peek(P.PROG_BASE + self.index[name] * P.PROG_STRIDE + P.PAD_TO_NOTE, 32, "seqm:map")
+                self.link.peek(P.PROG_BASE + self.index[name] * P.PROG_STRIDE + P.PAD_TO_NOTE, 32, f"{self.tag}:map")
                 return
         self.busy = False
         if self.new:
             self.ready.emit()
 
     def _on_reply(self, tag, d):
-        if not tag.startswith("seqm:") or not self.busy:
+        if not tag.startswith(self.tag + ":") or not self.busy:
             return
+        what = tag[len(self.tag) + 1:]
+        if what.startswith("name") and what[4:] != str(self.i):
+            return                                       # a reply from before a reset(): not the slot we asked
         b = bytes(d.get("bytes") or [])
         if d.get("timeout"):
             self.busy = False                            # try again at the next load()
             return
-        if tag == "seqm:name":
+        if what.startswith("name"):
             name = b.split(b"\0")[0].decode("latin-1").strip()
             if name and name[0].isprintable():
                 self.index.setdefault(name, self.i)      # (two programs with the same name: the first one)
@@ -2042,11 +2046,11 @@ class ProgMaps(QObject):
             else:
                 self.scanned = True
                 self._next_map()
-        elif tag == "seqm:map":
+        elif tag == f"{self.tag}:map":
             self.buf += b
             if len(self.buf) < 48:
                 a = P.PROG_BASE + self.index[self.cur] * P.PROG_STRIDE + P.PAD_TO_NOTE + len(self.buf)
-                self.link.peek(a, 48 - len(self.buf), "seqm:map")
+                self.link.peek(a, 48 - len(self.buf), f"{self.tag}:map")
                 return
             self.maps[self.cur] = list(self.buf[:48])
             self.new = True

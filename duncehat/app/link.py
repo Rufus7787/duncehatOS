@@ -279,6 +279,27 @@ class LinkWorker(QThread):
             self.reply.emit(p.tag, d)
 
 
+# ------------------------------------------------------------------ "Clear memory" guard
+# HW trap 2026-12-27: a LOAD with "Clear memory: YES" empties the whole sample memory, and the add-ons live there
+# (that's how they stay off the flash). So MIDI Screen goes too: the LCD mirror freezes and the app goes silent.
+# The app can't stop DO IT on the MPC itself, but it can read the screen and warn, and hold back its OWN DO IT.
+# Screens that mean "DO IT now wipes sample memory" (texts from the OS, load-sample-findings-2026-12-23.md):
+#   Program load  "Clear memory: NO/YES" + its confirm page "Clear all progs & samples!"
+#   Folder load   "Clear memory:" YES
+#   Project load  "DO IT will clear entire memory!"
+WIPE_SCREENS = (("clearmemory:yes", "Clear memory: YES"), ("clearmemoryyes", "Clear memory: YES"),
+                ("clearallprogs", "Clear all progs & samples"), ("clearentirememory", "clear entire memory"))
+
+
+def wipe_warning(text):
+    """LCD text -> what on this screen makes DO IT wipe sample memory, or "" when the screen is safe."""
+    flat = "".join(text.lower().split())   # no spaces: on a 2 x 16 LCD a sentence breaks across the two lines
+    for key, reason in WIPE_SCREENS:
+        if key in flat:
+            return reason
+    return ""
+
+
 # ------------------------------------------------------------------ the GUI-side object
 class Link(QObject):
     """Everything the GUI needs: send controls, and the MPC's state as far as we know it."""
@@ -294,6 +315,8 @@ class Link(QObject):
     peek_reply = Signal(str, dict)       # replies to PEEK/POKE tagged "seq…" (seqread.py, seqtrack.py)
     usb_reply = Signal(str, dict)        # replies to USB_OP tagged "usb:…" (usb.py), timeouts included
     dbg_reply = Signal(str, dict)        # replies tagged "dbg:…" (debugserver.py read-only peek)
+    wipe_risk = Signal(str)              # the MPC screen says DO IT would wipe sample memory: why ("" = safe again)
+    link_lost = Signal(bool)             # True: the MPC stopped answering (LED reads time out); False: back
 
     PAD_ROUTES = ("event+note", "event", "note")
 
@@ -343,6 +366,11 @@ class Link(QObject):
         self.allow_writes = False        # live edits into the MPC's memory (--live-writes); off until tested on HW
         self._quiet = False              # True while the MPC records: no background SysEx (see `recording`)
         self._resync = False             # one LED read allowed after a press of ours, even while quiet
+        self.wipe_reason = ""            # see wipe_warning: set while the MPC shows a "DO IT wipes memory" screen
+        self.wipe_seen_at = 0.0          # when such a screen was last on the MPC (time.time())
+        self.confirm_doit = None         # GUI hook: confirm_doit(reason) -> True = send our DO IT anyway
+        self.lost = False                # the MPC stopped answering (see LOST_AFTER)
+        self._led_misses = 0             # LED reads in a row without a reply
         self._lcd_last = None            # LCD text as last received, and when it last changed
         self._lcd_at = 0.0
         self._lcd_checked = False        # did we already do the "LCD went still" LED check?
@@ -481,6 +509,10 @@ class Link(QObject):
 
     # ---- FULL LEVEL / 12 LEVELS = CANCEL / DO IT, decided like the OS does (see protocol.INPUT_OBJ)
     def _level_press(self, name):
+        if (name == "LEVELS_12" and self.wipe_reason and self.confirm_doit
+                and not self.confirm_doit(self.wipe_reason)):
+            self.sent.emit("DO IT held back (" + self.wipe_reason + ")")   # nothing sent; the release finds no entry
+            return
         self._lvl[name] = {"state": "asking", "released": False, "code": None}
         self._req("peek", (P.INPUT_OBJ + P.IN_ONESHOT, 16), "lvl:" + name, tries=1, timeout=0.4)
 
@@ -768,11 +800,18 @@ class Link(QObject):
         if not self.connected:
             self.connected = True
             self.status.emit("link up · MPC talking", "ok")
+        self._heard()
         if t == "display":
             if d["codes"] != self._lcd_last:
                 self._lcd_last = list(d["codes"])
                 self._lcd_at = time.time()
                 self._lcd_checked = False
+                reason = wipe_warning("".join(lcdfont.char_for_code(c)[0] for c in d["codes"]))
+                if reason:
+                    self.wipe_seen_at = time.time()
+                if reason != self.wipe_reason:
+                    self.wipe_reason = reason
+                    self.wipe_risk.emit(reason)
             for c in d["codes"]:
                 if c < 32 and lcdfont.char_for_code(c)[1] and c not in self.seen_unknown:   # one list: lcdfont.CODE_MAP
                     self.seen_unknown.add(c)
@@ -815,9 +854,16 @@ class Link(QObject):
         if tag.startswith("lvl:"):
             self._level_decide(tag[4:], d)
             return
+        if not d.get("timeout"):
+            self._heard()
         if tag == "leds":
             if not d.get("timeout"):
                 self._on_leds(d.get("bytes") or [])
+            else:
+                self._led_misses += 1
+                if self._led_misses >= self.LOST_AFTER and not self.lost:
+                    self.lost = True
+                    self.link_lost.emit(True)
             return
         if tag == "track":
             if not d.get("timeout"):
@@ -848,6 +894,17 @@ class Link(QObject):
                     self.note_map[off + k] = v
             self.note_map_real = True
             self.state_changed.emit()
+
+    # LED reads go out every 250 ms (slower outside MPC MODE), one try each. This many in a row without a reply = the
+    # MPC stopped answering: MIDI Screen wiped by a Clear memory load, cable out, MPC off.
+    LOST_AFTER = 3
+
+    def _heard(self):
+        """Something came in from the MPC: it is alive."""
+        self._led_misses = 0
+        if self.lost:
+            self.lost = False
+            self.link_lost.emit(False)
 
     def _on_midi_in(self, status, a, b):
         kind, ch = status & 0xF0, status & 0x0F

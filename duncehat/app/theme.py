@@ -128,6 +128,12 @@ QMenu::item:disabled {{ color: #5a5a60; }}
 QScrollBar:horizontal, QScrollBar:vertical {{ background: {C['chrome']}; height: 10px; width: 10px; }}
 QScrollBar::handle {{ background: {C['line']}; border-radius: 4px; }}
 QSplitter::handle {{ background: {C['line']}; }}
+QRadioButton::indicator {{ width: 12px; height: 12px; border-radius: 7px;
+    border: 1px solid {C['text_dim']}; background: {C['chrome']}; }}
+QRadioButton::indicator:hover {{ border-color: {C['accent']}; }}
+QRadioButton::indicator:checked {{ border-color: {C['accent']}; background: qradialgradient(cx:0.5, cy:0.5,
+    radius:0.5, fx:0.5, fy:0.5, stop:0 {C['accent']}, stop:0.5 {C['accent']}, stop:0.6 {C['chrome']},
+    stop:1 {C['chrome']}); }}
 QLabel#h {{ color: {C['text_dim']}; font-weight: bold; letter-spacing: 1px; font-size: 11px; }}
 """
 

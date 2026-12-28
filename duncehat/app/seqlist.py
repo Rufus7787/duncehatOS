@@ -378,8 +378,9 @@ class SeqPanel(QWidget):
                     it.setForeground(c, acc)
                 it.setToolTip(1, "Queued: the MPC plays this one when the current sequence ends")
             self.tree.addTopLevelItem(it)
-            if num == keep:
-                self.tree.setCurrentItem(it)
+            if num == (keep if keep is not None else self.current):
+                self.tree.setCurrentItem(it)   # (no current row = End / Home did nothing the first time; this doesn't
+                                               # click it, so the MPC isn't switched)
         self.tree.verticalScrollBar().setValue(scroll)
         if self.next:
             e = lst.entries.get(self.next)

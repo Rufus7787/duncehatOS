@@ -95,13 +95,17 @@ class ProgLive(QObject):
     message = Signal(str)
     logged = Signal(str)
 
-    def __init__(self, link):
+    def __init__(self, link, tag="seqp"):
         super().__init__()
         self.link = link
+        self.tag = tag                # reply tag prefix, one per panel (two panels never read each other's replies);
+                                      # it must start with "seq": link.py only passes those tags on (peek_reply)
         link.peek_reply.connect(self._on_reply)
         self.active = False
         self.pad = 0
-        self.prog = None              # current program index
+        self.prog = None              # index of the program shown (the MPC's current one, or the browsed one)
+        self.mpc_prog = None          # index of the MPC's current program (what its pads play)
+        self.view = None              # None = follow the MPC; an index = browse that program (read-only)
         self.rec = None               # parsed record of self.pad
         self.prog_name = ""
         self.note = None              # MIDI note of self.pad
@@ -127,6 +131,21 @@ class ProgLive(QObject):
         return bool(w and self.link.connected and not self.link.recording and len(w.reqs) <= 1)
 
     @property
+    def browsing(self):
+        """Showing another program than the one the MPC is on? Then nothing may be written (read-only)."""
+        return self.view is not None and self.view != self.mpc_prog
+
+    def set_view(self, idx):
+        """Browse program idx (None = follow the MPC again). Read at the next step; until then the old pad values
+        are cleared, so they never show under the new program's name."""
+        if idx == self.view:
+            return
+        self.view = idx
+        self.rec = self.raw = None
+        self.loaded.emit(self.pad, {})
+        self.refresh()                       # (busy reading: the step that ends calls refresh again, see 'note')
+
+    @property
     def base(self):
         return PROG_BASE + (self.prog or 0) * PROG_SIZE
 
@@ -149,7 +168,7 @@ class ProgLive(QObject):
         if self._step or self._w or not self.link.connected or self.link.recording:
             return
         self._step = "idx"
-        self.link.peek(PROG_IDX, 2, "seqp:idx")
+        self.link.peek(PROG_IDX, 2, f"{self.tag}:idx")
 
     def _watch(self):
         if not self.active:
@@ -170,12 +189,12 @@ class ProgLive(QObject):
 
     def _peek_more(self):
         a = self.pad_addr(self.pad) + len(self._buf)
-        self.link.peek(a, min(32, PAD_SIZE - len(self._buf)), "seqp:rec")
+        self.link.peek(a, min(32, PAD_SIZE - len(self._buf)), f"{self.tag}:rec")
 
     def _on_reply(self, tag, d):
-        if not tag.startswith("seqp:"):
+        if not tag.startswith(self.tag + ":"):
             return
-        what = tag[5:]
+        what = tag[len(self.tag) + 1:]
         if what.startswith("w_"):
             self._write_step(what, d)
             return
@@ -188,12 +207,14 @@ class ProgLive(QObject):
         if what == "idx":
             self._dbg(f"program index {b.hex()} (had {self.prog})")
             idx = struct.unpack("<H", b[:2])[0] if len(b) >= 2 else 0
-            if idx != self.prog:              # another program: its name, then all 48 sample names (48 PEEKs)
-                self.prog = idx
+            self.mpc_prog = idx
+            target = idx if self.view is None else self.view
+            if target != self.prog:           # another program: its name, then all 48 sample names (48 PEEKs)
+                self.prog = target
                 self._names_q = list(range(PADS))
                 self._names = [""] * PADS
                 self._step = "pname"
-                self.link.peek(self.base + 4, 16, "seqp:pname")
+                self.link.peek(self.base + 4, 16, f"{self.tag}:pname")
             else:
                 self._read_record()
         elif what == "pname":
@@ -209,9 +230,12 @@ class ProgLive(QObject):
                 self._again = False
                 self._read_record()
                 return
-            self.link.peek(self.base + PAD_TO_NOTE + self.pad, 1, "seqp:note")
+            self.link.peek(self.base + PAD_TO_NOTE + self.pad, 1, f"{self.tag}:note")
         elif what == "note":
             self._step = None
+            if (self.mpc_prog if self.view is None else self.view) != self.prog:
+                self.refresh()                # another program was picked while we were reading this one
+                return
             note = b[0] if b else None
             if self._buf != self.raw or note != self.note:
                 self.raw, self.note = self._buf, note
@@ -222,7 +246,7 @@ class ProgLive(QObject):
                     + f" | layer 1: {self.rec['names'][0]} level {self.rec['layers'][0]['level']} "
                       f"tune {self.rec['layers'][0]['tune']}")
                 self.loaded.emit(self.pad, self.rec)
-            self.status.emit(f"program #{self.prog} {self.prog_name}")
+            self.status.emit(f"program #{self.prog} {self.prog_name}" + (" · read-only" if self.browsing else ""))
         elif what.startswith("name"):
             p = int(what[4:])
             self._names[p] = b.split(b"\0")[0].decode("latin-1").strip()
@@ -232,7 +256,7 @@ class ProgLive(QObject):
         if self._names_q:
             p = self._names_q.pop(0)
             self._step = "names"
-            self.link.peek(self.pad_addr(p), 16, f"seqp:name{p}")
+            self.link.peek(self.pad_addr(p), 16, f"{self.tag}:name{p}")
         else:
             self.names.emit(list(self._names))
             self.raw = None                   # force a fresh 'loaded' for the selected pad
@@ -249,6 +273,10 @@ class ProgLive(QObject):
         if L.recording:
             self.message.emit("The MPC is recording: no changes now")
             return False
+        if self.browsing:
+            self.message.emit("You're looking at another program than the MPC's: read-only "
+                              "(pick \"The MPC's program\" in the program box to edit)")
+            return False
         if self.prog is None or self.rec is None:
             return False
         job = {"name": name, "layer": layer, "value": value, "pad": self.pad, "prog": self.prog,
@@ -257,7 +285,7 @@ class ProgLive(QObject):
             self._queue[(name, layer, self.pad)] = job
             return True
         self._w = job
-        L.peek(PROG_IDX, 2, "seqp:w_idx")
+        L.peek(PROG_IDX, 2, f"{self.tag}:w_idx")
         return True
 
     def _write_step(self, what, d):
@@ -279,9 +307,9 @@ class ProgLive(QObject):
                 self.refresh()
                 return
             self._dbg(f"POKE 0x{w['addr']:08X} <- {bytes(w['data']).hex()}")
-            L.poke(w["addr"], w["data"], "seqp:w_set")
+            L.poke(w["addr"], w["data"], f"{self.tag}:w_set")
         elif what == "w_set":
-            L.peek(w["addr"], len(w["data"]), "seqp:w_chk")
+            L.peek(w["addr"], len(w["data"]), f"{self.tag}:w_chk")
         elif what == "w_chk":
             self._w = None
             ok = list(b) == w["data"]
@@ -301,7 +329,7 @@ class ProgLive(QObject):
             if self._queue:
                 key = next(iter(self._queue))
                 self._w = self._queue.pop(key)
-                L.peek(PROG_IDX, 2, "seqp:w_idx")
+                L.peek(PROG_IDX, 2, f"{self.tag}:w_idx")
 
 
 def pan_text(v):
@@ -326,10 +354,11 @@ TUNE_MAX_W = 130              # the Tune box: room for "-36.00 st", not the whol
 class PadPanel(QWidget):
     pad_chosen = Signal(int)
 
-    def __init__(self, link, parent=None):
+    def __init__(self, link, parent=None, tag="seqp", browse=False):
+        """browse = a program box above the pads (look at any program in the MPC's memory; SAMPLE + PROG's LIVE)."""
         super().__init__(parent)
         self.link = link
-        self.live = ProgLive(link)
+        self.live = ProgLive(link, tag)
         self.layer = 0
         self._loading = False
         self.pending = {}             # name -> value waiting for the debounce
@@ -352,11 +381,25 @@ class PadPanel(QWidget):
         self.state = QLabel("")
         self.state.setStyleSheet(f"color: {C['text_dim']};")
         self._state = ""                          # ProgLive's last status line (see _status)
+        self.prog_box = QComboBox()
+        self.prog_box.setToolTip("Look at any program in the MPC's memory (read-only).\n"
+                                 "\"The MPC's program\" = the one its pads play now: that one you can edit")
+        self.prog_box.setMinimumWidth(200)
+        self.prog_box.addItem("The MPC's program", None)
+        self.prog_box.currentIndexChanged.connect(lambda i: self._pick_program(self.prog_box.itemData(i)))
         top.addWidget(h)
         top.addWidget(self.title)
         top.addStretch(1)
         top.addWidget(self.state)
         left.addLayout(top)
+        if browse:
+            prow = QHBoxLayout()                  # own row: in the top row it widened the column (sliders shrank)
+            prow.addWidget(QLabel("Program"))
+            prow.addWidget(self.prog_box)
+            prow.addStretch(1)
+            left.addLayout(prow)
+        else:
+            self.prog_box.hide()                  # (kept, unshown: set_programs / _pick_program still work)
         self.context = QLabel("")                 # whose program this is (set by the SEQ + TRACK page)
         self.context.setWordWrap(True)
         left.addWidget(self.context)
@@ -472,6 +515,32 @@ class PadPanel(QWidget):
         self.state.setText("" if dup else text)
         self.context.setToolTip(text if dup else "")
 
+    def set_programs(self, progs, used=None):
+        """Fill the program box: progs = [(index, name)] (slot order), used = {name: [track numbers]} of the
+        sequence on screen. Keeps the browsed program picked if it's still there."""
+        used = used or {}
+        sig = (tuple(progs), tuple(sorted((k, tuple(v)) for k, v in used.items())))
+        if sig == getattr(self, "_prog_sig", None):
+            return                                # nothing new: don't rebuild (that would close an open list)
+        self._prog_sig = sig
+        keep = self.live.view
+        self.prog_box.blockSignals(True)
+        self.prog_box.clear()
+        self.prog_box.addItem("The MPC's program", None)
+        for idx, name in progs:
+            tracks = used.get(name.strip(), [])
+            on = ("  ·  " + ", ".join(f"T{t:02d}" for t in tracks)) if tracks else ""
+            self.prog_box.addItem(f"#{idx:02d}  {name}{on}", idx)
+        i = self.prog_box.findData(keep) if keep is not None else 0
+        self.prog_box.setCurrentIndex(max(0, i))
+        self.prog_box.blockSignals(False)
+        if keep is not None and i < 0:            # the browsed program is gone (deleted / renamed on the MPC)
+            self._pick_program(None)
+
+    def _pick_program(self, idx):
+        self.live.set_view(idx)
+        self._enable()
+
     def set_active(self, on):
         self.live.active = on
         if on:
@@ -488,10 +557,13 @@ class PadPanel(QWidget):
             self._loaded(self.live.pad, self.live.rec)
 
     def _enable(self):
-        on = self.link.allow_writes and self.live.rec is not None
+        browsing = self.live.browsing
+        on = self.link.allow_writes and self.live.rec is not None and not browsing
+        tip = ("Another program than the MPC's: read-only (pick \"The MPC's program\" to edit)" if browsing
+               else "Switch LIVE EDIT on (top right) to change the MPC from here")
         for w in self.ctrl.values():
             w.setEnabled(on)
-            w.setToolTip("" if on else "Switch LIVE EDIT on (top right) to change the MPC from here")
+            w.setToolTip("" if on else tip)
 
     def _names(self, names):
         for p, b in enumerate(self.pad_btns):

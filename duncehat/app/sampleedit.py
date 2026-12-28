@@ -26,11 +26,13 @@ from PySide6.QtCore import Qt, QObject, QTimer, Signal, QByteArray, QBuffer, QIO
 from PySide6.QtGui import QPainter, QColor, QPen, QKeySequence, QShortcut, QPolygonF
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton, QSpinBox,
                                QDoubleSpinBox, QSlider, QRadioButton, QButtonGroup, QCheckBox, QLineEdit, QComboBox,
-                               QFileDialog, QMessageBox, QFrame)
+                               QFileDialog, QMessageBox, QFrame, QStackedWidget)
 
 import chop as K
 import pgmfile as G
 import wavio as W
+from progedit import PadPanel
+from seqtrack import ProgMaps
 from theme import C, qc
 
 BANK_COLS = ["#e8c94a", "#45c8f5", "#9dff3a", "#ff7a5c"]        # same as the PAD panel (progedit.py)
@@ -118,6 +120,7 @@ class WaveView(QWidget):
         self.sel = None                 # selected slice
         self.play_pos = -1
         self.snap = True
+        self.stereo = False             # draw L and R in their own lanes (only for a stereo sample)
         self.colour_of = lambda i: None # slice -> pad colour (set by the page)
         self._drag = None               # index of the cut being dragged
         self._hover = None
@@ -133,6 +136,16 @@ class WaveView(QWidget):
         if self.sel is not None and self.sel >= len(self.starts):
             self.sel = None
         self.update()
+
+    def set_stereo(self, on):
+        self.stereo = bool(on)
+        self.update()
+
+    def lanes(self):
+        """The waves to draw, top to bottom: [L, R] in stereo view, else [the mono mix]."""
+        if self.stereo and self.data is not None and self.data.shape[1] == 2:
+            return [self.data[:, 0], self.data[:, 1]]
+        return [self.mono]
 
     def fit(self):
         self.v0, self.v1 = 0, len(self.mono) if self.mono is not None else 0
@@ -173,7 +186,6 @@ class WaveView(QWidget):
             p.drawText(self.rect(), Qt.AlignCenter, "Open a WAV (button above) or drop one here")
             return
         ruler = 16
-        mid, amp = ruler + (h - ruler) / 2, (h - ruler) / 2 - 4
         # slices: shaded in the colour of their pad's bank, the selected one brighter
         for i in range(len(self.starts)):
             a, b = self.slice_range(i)
@@ -184,18 +196,20 @@ class WaveView(QWidget):
             c = QColor(col) if col else qc("text_dim")
             c.setAlpha(70 if i == self.sel else (28 if col else 10) + (8 if i % 2 else 0))
             p.fillRect(int(x0), ruler, int(x1 - x0) + 1, h - ruler, c)
-        # the wave: per pixel column the min and max of the samples in it (or the samples themselves, zoomed in)
-        seg = self.mono[self.v0:self.v1]
-        p.setPen(QPen(qc("accent2"), 1))
-        if len(seg) >= 2 * w:
-            edges = np.linspace(0, len(seg), w + 1).astype(np.int64)[:-1]
-            lo, hi = np.minimum.reduceat(seg, edges), np.maximum.reduceat(seg, edges)
-            p.drawLines([QLineF(x, mid - hi[x] * amp, x, mid - lo[x] * amp) for x in range(len(edges))])
-        else:
-            xs = (np.arange(len(seg)) * w / max(1, len(seg)))
-            p.drawPolyline(QPolygonF([QPointF(xs[k], mid - seg[k] * amp) for k in range(len(seg))]))
-        p.setPen(QPen(qc("line"), 1))
-        p.drawLine(0, int(mid), w, int(mid))
+        # the wave(s): one lane per channel in stereo view, else one lane for the mono mix
+        lanes = self.lanes()
+        lane_h = (h - ruler) / len(lanes)
+        for c, wav in enumerate(lanes):
+            top = ruler + c * lane_h
+            mid, amp = top + lane_h / 2, lane_h / 2 - 4
+            self._draw_wave(p, wav[self.v0:self.v1], w, mid, amp)
+            p.setPen(QPen(qc("line"), 1))
+            p.drawLine(0, int(mid), w, int(mid))
+            if len(lanes) == 2:
+                if c:
+                    p.drawLine(0, int(top), w, int(top))     # the border between L and R
+                p.setPen(qc("text_dim"))
+                p.drawText(w - 14, int(top) + 28, "LR"[c])
         # time ruler
         p.fillRect(0, 0, w, ruler, qc("chrome"))
         p.setPen(qc("text_dim"))
@@ -222,6 +236,18 @@ class WaveView(QWidget):
             p.setPen(QPen(qc("label"), 1))
             x = int(self.x_at(self.play_pos))
             p.drawLine(x, ruler, x, h)
+
+    @staticmethod
+    def _draw_wave(p, seg, w, mid, amp):
+        """One channel: per pixel column the min and max of the samples in it (or the samples themselves, zoomed in)."""
+        p.setPen(QPen(qc("accent2"), 1))
+        if len(seg) >= 2 * w:
+            edges = np.linspace(0, len(seg), w + 1).astype(np.int64)[:-1]
+            lo, hi = np.minimum.reduceat(seg, edges), np.maximum.reduceat(seg, edges)
+            p.drawLines([QLineF(x, mid - hi[x] * amp, x, mid - lo[x] * amp) for x in range(len(edges))])
+        elif len(seg):
+            xs = (np.arange(len(seg)) * w / max(1, len(seg)))
+            p.drawPolyline(QPolygonF([QPointF(xs[k], mid - seg[k] * amp) for k in range(len(seg))]))
 
     # ---- mouse
     def mousePressEvent(self, e):
@@ -385,6 +411,9 @@ def write_folder(root, name, files):
     return folder
 
 
+RESCAN_MS = 10000                    # LIVE: re-read the MPC's program names this often (only while stopped)
+
+
 class SamplePage(QWidget):
     message = Signal(str)               # status bar
     logged = Signal(str)                # history line
@@ -396,6 +425,7 @@ class SamplePage(QWidget):
         self.src_name = ""
         self.slices = []                # rendered slices (cached until the cuts or options change)
         self._dirty = True
+        self._quiet = False             # True while the page fills in its own settings (no auto chop then)
         self._bstep = None              # bounce in progress: "topc" / "tompc"
         self._bfiles = None
         self._bnote = None
@@ -415,6 +445,11 @@ class SamplePage(QWidget):
         self.open_btn.clicked.connect(self.open_dialog)
         self.file_l = QLabel("no sample")
         self.file_l.setStyleSheet(f"color: {C['text_dim']};")
+        self.stereo_cb = QCheckBox("Stereo view")
+        self.stereo_cb.setToolTip("Show the left and right channel in their own lanes (stereo samples only).\n"
+                                  "Cuts are found on the mix of both either way")
+        self.stereo_cb.setEnabled(False)
+        self.stereo_cb.toggled.connect(lambda on: self.wave.set_stereo(on))
         self.fit_btn = QPushButton("Fit")
         self.fit_btn.setToolTip("Show the whole sample (Ctrl+wheel on the wave = zoom, wheel = scroll)")
         self.play_btn = QPushButton("▶ Play  (Space)")
@@ -422,7 +457,7 @@ class SamplePage(QWidget):
         self.stop_btn.setFixedWidth(34)
         r1.addWidget(self.open_btn)
         r1.addWidget(self.file_l, 1)
-        for b in (self.fit_btn, self.play_btn, self.stop_btn):
+        for b in (self.stereo_cb, self.fit_btn, self.play_btn, self.stop_btn):
             r1.addWidget(b)
         lay.addLayout(r1)
 
@@ -459,7 +494,8 @@ class SamplePage(QWidget):
         self.hit_snap_cb.setToolTip("Beat grid: move each cut onto the real hit (up to 10 ms early / 30 ms late).\n"
                                     "Played breaks sit behind the grid, so plain grid cuts start with the tail of the hit before")
         self.chop_btn = QPushButton("Chop")
-        self.chop_btn.setToolTip("Replace the cuts with new ones (Hits / Equal / Beat grid)")
+        self.chop_btn.setToolTip("Chop again with these settings. Changing a setting already re-chops;\n"
+                                 "this is for after you moved cuts by hand")
         self.clear_btn = QPushButton("Clear cuts")
         self.snap_cb = QCheckBox("Snap to zero crossings")
         self.snap_cb.setChecked(True)
@@ -543,7 +579,53 @@ class SamplePage(QWidget):
         prog.setRowStretch(len(rows) + 4, 1)
         bot.addLayout(prog)
         bot.addStretch(1)
-        lay.addLayout(bot)
+
+        # --- PC / LIVE: what the bottom half works on. PC = chop a WAV into a new program (files, bounce).
+        # LIVE = the programs in the MPC's memory (look at any of them, edit the one its pads play)
+        srow = QHBoxLayout()
+        self.src_btns = []
+        sg = QButtonGroup(self)
+        for k, (text, tip) in enumerate((
+                ("PC", "Chop a WAV into a new program: files on the PC, BOUNCE TO MPC puts them on the card"),
+                ("LIVE  ·  MPC", "The programs in the MPC's memory: look at any of them (read-only),\n"
+                                 "edit the one the MPC's pads play (with LIVE EDIT on)"))):
+            b = QPushButton(text)
+            b.setCheckable(True)
+            b.setToolTip(tip)
+            sg.addButton(b, k)
+            srow.addWidget(b)
+            self.src_btns.append(b)
+        self.src_btns[0].setChecked(True)
+        self.live_btn = QPushButton("LIVE EDIT")
+        self.live_btn.setCheckable(True)
+        self.live_btn.setToolTip("The same switch as in SEQ + TRACK: on = pad changes go straight into the MPC's "
+                                 "memory\n(not the card: SAVE on the MPC to keep them)")
+        self.live_btn.hide()
+        srow.addSpacing(16)
+        srow.addWidget(self.live_btn)
+        srow.addStretch(1)
+        lay.addLayout(srow)
+        self.bottom = QStackedWidget()
+        pc = QWidget()
+        pc.setLayout(bot)
+        self.livepads = PadPanel(link, tag="seqsp", browse=True)      # own tags ("seq…": link.py only passes those on)
+        self.bottom.addWidget(pc)
+        self.bottom.addWidget(self.livepads)
+        lay.addWidget(self.bottom)
+        self.live_maps = ProgMaps(link, tag="seqsm")                  # the program names (slot order)
+        self.set_live = None            # duncehat.py: SEQ + TRACK's LIVE EDIT switch (one switch for the whole app)
+        self.seq_now = lambda: None     # duncehat.py: the sequence SEQ + TRACK read last (which tracks use what)
+        sg.idClicked.connect(self.set_source)
+        self.live_btn.clicked.connect(self._toggle_live)
+        self.live_maps.ready.connect(self._live_programs)
+        # the MPC's program list changes behind our back (a LOAD or a bounce loaded on the MPC): re-read the names
+        # every RESCAN_MS while LIVE is shown and the MPC is stopped; set_programs only rebuilds when something changed
+        self._rescan_t = QTimer(self, interval=RESCAN_MS)
+        self._rescan_t.timeout.connect(self._rescan)
+        self.livepads.live.status.connect(lambda _t: (self._live_context(), self._live_programs()))
+        self.livepads.live.message.connect(self.message)
+        self.livepads.live.logged.connect(self.logged)
+        link.state_changed.connect(self._sync_live_btn)
 
         # --- wiring
         self.fit_btn.clicked.connect(self.wave.fit)
@@ -566,6 +648,17 @@ class SamplePage(QWidget):
         self.norm_cb.toggled.connect(self._options_changed)
         self.first_bank.currentIndexChanged.connect(lambda b: self.pads.show_bank(b))
         self.usb.changed.connect(self._usb_changed)
+        # auto chop: touching a mode's own control picks that mode, and any chop setting re-chops. A short timer
+        # gathers the changes, so dragging the slider or typing "120" chops once, not at every step
+        self._chop_t = QTimer(self, singleShot=True, interval=150)
+        self._chop_t.timeout.connect(self.do_chop)
+        self.mode.idClicked.connect(lambda _id: self._auto_chop())
+        self.sens.valueChanged.connect(lambda _v: self._auto_chop(self.m_hits))
+        self.n_slices.valueChanged.connect(lambda _v: self._auto_chop(self.m_equal))
+        self.bpm.valueChanged.connect(lambda _v: self._auto_chop(self.m_beat))
+        self.per_beat.currentIndexChanged.connect(lambda _i: self._auto_chop(self.m_beat))
+        self.hit_snap_cb.toggled.connect(lambda _on: self._auto_chop(self.m_beat))
+        self.snap_cb.toggled.connect(lambda _on: self._auto_chop())
 
         QShortcut(QKeySequence("Space"), self, activated=self.play, context=Qt.WidgetWithChildrenShortcut)
         for k, key in PAD_KEYS.items():
@@ -573,6 +666,90 @@ class SamplePage(QWidget):
                       context=Qt.WidgetWithChildrenShortcut)
         QShortcut(QKeySequence("Delete"), self, activated=self.delete_cut, context=Qt.WidgetWithChildrenShortcut)
         self._refresh()
+
+    # ---- LIVE: the MPC's programs
+    def set_source(self, k):
+        """0 = PC (chop, bounce), 1 = LIVE (the MPC's programs)."""
+        self.src_btns[k].setChecked(True)
+        self.bottom.setCurrentIndex(k)
+        self.live_btn.setVisible(k == 1)
+        self._live_active(k == 1 and self.isVisible())
+
+    def _live_active(self, on):
+        self.livepads.set_active(on)
+        self._rescan_t.start() if on else self._rescan_t.stop()
+        if on:
+            self.live_maps.reset()                   # programs may have been loaded / deleted on the MPC since
+            self._live_programs()
+            self._sync_live_btn()
+            self.livepads._enable()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._live_active(self.bottom.currentIndex() == 1)
+
+    def hideEvent(self, e):
+        self._live_active(False)
+        super().hideEvent(e)
+
+    def _live_programs(self):
+        """Fill LIVE's program box: every program in the MPC's memory + the tracks of SEQ + TRACK's sequence that
+        use it. Reads nothing while the MPC records (our SysEx would end up in the recording)."""
+        if self.link.recording or self.bottom.currentIndex() != 1:
+            return
+        if not self.live_maps.scanned:
+            self.live_maps.scan()                    # ready -> here again
+            return
+        mpc = self.livepads.live.mpc_prog
+        if mpc is not None and mpc not in dict(self.live_maps.programs()):
+            self._rescan()                           # the MPC is on a program we don't know yet: read the list again
+            return
+        used = {}
+        for t, tr in sorted(((self.seq_now() or {}).get("tracks") or {}).items()):
+            name = (tr.get("program") or "").strip()
+            if name and name.upper() != "OFF":
+                used.setdefault(name, []).append(t)
+        self.livepads.set_programs(self.live_maps.programs(), used)
+
+    def _rescan(self):
+        """Read the program names again (quietly: not while playing / recording, not while a scan runs)."""
+        m = self.live_maps
+        if m.busy or not self.link.connected or self.link.playing or self.link.recording:
+            return
+        if self.bottom.currentIndex() != 1 or not self.isVisible():
+            return
+        m.reset()
+        m.scan()                                     # ready -> _live_programs -> set_programs (only if changed)
+
+    def _live_context(self):
+        live = self.livepads.live
+        if live.prog is None:
+            self.livepads.set_context("")
+            return
+        name = live.prog_name or f"#{live.prog}"
+        seq = self.seq_now()
+        on = [t for t, tr in sorted(((seq or {}).get("tracks") or {}).items())
+              if (tr.get("program") or "").strip() == name]
+        where = (" · used on " + ", ".join(f"track {t:02d}" for t in on)) if on else \
+                (" · not used in sequence " + seq["name"].strip() if seq and seq.get("name") else "")
+        if live.browsing:
+            self.livepads.set_context(f"Looking at program {name} (read-only){where}. The MPC's pads still play "
+                                      f"its own program: pick \"The MPC's program\" to edit that one.", warn=True)
+        else:
+            self.livepads.set_context(f"Program {name}: the one the MPC's pads play{where}. "
+                                      f"LIVE EDIT on = changes go straight into its memory (SAVE on the MPC to keep them).")
+
+    def _toggle_live(self, on):
+        if self.set_live:
+            self.set_live(on)
+        self._sync_live_btn()
+        self.livepads._enable()
+
+    def _sync_live_btn(self):
+        on = bool(self.link.allow_writes)
+        if self.live_btn.isChecked() != on:
+            self.live_btn.setChecked(on)
+        self.live_btn.setText("LIVE EDIT  ON" if on else "LIVE EDIT  OFF")
 
     @staticmethod
     def _title(text):
@@ -619,11 +796,14 @@ class SamplePage(QWidget):
         self.wave.set_audio(data)
         sec = len(data) / W.MPC_RATE
         ch = "stereo" if data.shape[1] == 2 else "mono"
+        self.stereo_cb.setEnabled(ch == "stereo")
         self.file_l.setText(f"{name}   ·   {sec:.3f} s   ·   {ch}" + (f"   ·   {', '.join(notes)}" if notes else ""))
         self.file_l.setStyleSheet(f"color: {C['text']};")
         bpm, bars = K.bpm_guess(len(data), W.MPC_RATE)
         if bpm:
+            self._quiet = True                       # our own guess: don't switch to Beat grid for it
             self.bpm.setValue(bpm)
+            self._quiet = False
             self.bpm.setToolTip(f"Guess: a loop of {bars} bar{'s' if bars > 1 else ''} at {bpm} BPM")
         safe = name.replace(" ", "_")                # spaces work on the MPC itself, but file names stay safer without
         self.prog_name.setText(G.clean_name(safe, 10) or "PROG")
@@ -631,6 +811,14 @@ class SamplePage(QWidget):
         self.do_chop()
 
     # ---- cuts
+    def _auto_chop(self, radio=None):
+        """A chop setting changed: select its mode (radio) and chop again in a moment."""
+        if self._quiet or self.data is None:
+            return
+        if radio is not None and not radio.isChecked():
+            radio.setChecked(True)
+        self._chop_t.start()                         # (re)start: the last change in 150 ms wins
+
     def do_chop(self):
         if self.data is None:
             return
