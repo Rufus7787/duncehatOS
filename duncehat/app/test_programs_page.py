@@ -335,9 +335,9 @@ pokes = getattr(mpc, "sample_pokes", 0)
 view._ask_trim(10, 100)
 settle(0.3)
 assert getattr(mpc, "sample_pokes", 0) == pokes and "LIVE EDIT is off" in said[-1], said[-1:]
-page.live_btn.click()                                # the real button (HW 28 Dec: the controls stayed grey)
+win.live_btn.click()                                 # the real button: the master in the top bar (HW 28 Dec: grey)
 assert L.allow_writes and view.start_sb.isEnabled() and view.wave.editable and view.start_sb.value() == 1200
-page.live_btn.click()
+win.live_btn.click()
 assert not L.allow_writes and not view.start_sb.isEnabled()
 win.seqpage._set_live(True)                          # switched on in SEQ + TRACK: the view notices by itself
 wait(lambda: view.start_sb.isEnabled() and view.wave.editable, 3, "trim controls on after LIVE EDIT elsewhere")

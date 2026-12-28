@@ -206,7 +206,7 @@ syn.refresh()
 assert not k.isEnabled() and not kb.isEnabled()
 knob_off, key_off = light(k, 46, 61), light(kb, 10, kb.height() - 10)
 assert knob_off < knob_on - 40 and key_off < key_on - 60, (knob_on, knob_off, key_on, key_off)
-why = "LIVE EDIT is off (switch it on in SEQ + TRACK)"
+why = "LIVE EDIT is off (switch it on in the top bar)"
 assert why in syn.line.text() and why in syn.on_btn.toolTip() and not syn.on_btn.isEnabled(), syn.line.text()
 if OUT:
     syn.grab().save(os.path.join(OUT, "D_synth_liveoff.png"))

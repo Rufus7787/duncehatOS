@@ -376,7 +376,7 @@ class StagePage(QWidget):
         self.badge.setAlignment(Qt.AlignCenter)
         self.badge.setMinimumHeight(48)
         self.badge.setToolTip("LIVE EDIT: may the app change the MPC (mutes, notes...)? "
-                              "Switched on SEQ + TRACK (top right). Display only here.")
+                              "Switched with the LIVE EDIT button in the top bar. Display only here.")
         right.addWidget(self.lcd)
         right.addWidget(self.badge)
         right.addStretch(1)
@@ -427,8 +427,6 @@ class StagePage(QWidget):
         """Every message the bottom bar gets, big. A refusal (LIVE EDIT off, busy...) in red."""
         if not text:
             return
-        if "LIVE EDIT is off" in text or "switch LIVE EDIT on" in text:
-            text += "   ·   the switch is on SEQ + TRACK (Ctrl+2)"     # (its "top right" means there, not here)
         self.banner.setText(text)
         self._banner_look("no" if REFUSAL.search(text) else "info")
         self._fade.start(MESSAGE_FADE_MS)

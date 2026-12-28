@@ -378,7 +378,7 @@ def why_not(live, writer):
         return live.can_edit_structure()
     L = live.link
     if not L.allow_writes:
-        return "LIVE EDIT is off: switch it on (top right) to change notes on the MPC"
+        return "LIVE EDIT is off: switch it on (top bar) to change notes on the MPC"
     if L.recording:
         return "The MPC is recording: no changes now"
     if not live.seq or live._busy_writing() or live.reader.busy:

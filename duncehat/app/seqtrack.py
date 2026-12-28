@@ -475,7 +475,7 @@ class LiveSeq(QObject):
         the end (solo uses it). One history line: `label`, or "Track 05 muted on the MPC" for a single track."""
         L = self.link
         if not L.allow_writes:
-            self.message.emit("LIVE EDIT is off: switch it on (top right) to change mutes on the MPC")
+            self.message.emit("LIVE EDIT is off: switch it on (top bar) to change mutes on the MPC")
             return False
         if L.recording:
             self.message.emit("The MPC is recording: no changes now")
@@ -502,7 +502,7 @@ class LiveSeq(QObject):
         if not L.track_ops:
             return False
         if not L.allow_writes:
-            self.message.emit("LIVE EDIT is off: switch it on (top right) to solo on the MPC")
+            self.message.emit("LIVE EDIT is off: switch it on (top bar) to solo on the MPC")
             return False
         if L.recording:
             self.message.emit("The MPC is recording: no changes now")
@@ -851,7 +851,7 @@ class LiveSeq(QObject):
         after() runs when everything stuck (to update the app's copy); done(ok) at the end."""
         L = self.link
         if not L.allow_writes:
-            self.message.emit("LIVE EDIT is off: switch it on (top right) to change the MPC")
+            self.message.emit("LIVE EDIT is off: switch it on (top bar) to change the MPC")
             return False
         if L.recording:
             self.message.emit("The MPC is recording: no changes now")
@@ -877,7 +877,7 @@ class LiveSeq(QObject):
         written = how many items really changed. No pointer check: the checks in the items do that job."""
         L = self.link
         if not L.allow_writes:
-            self.message.emit("LIVE EDIT is off: switch it on (top right) to change the MPC")
+            self.message.emit("LIVE EDIT is off: switch it on (top bar) to change the MPC")
             return False
         if L.recording:
             self.message.emit("The MPC is recording: no changes now")
@@ -1080,7 +1080,7 @@ class LiveSeq(QObject):
         Returns False (and writes nothing) if it can't start now."""
         L = self.link
         if not L.allow_writes:
-            self.message.emit("LIVE EDIT is off: switch it on (top right) to change notes on the MPC")
+            self.message.emit("LIVE EDIT is off: switch it on (top bar) to change notes on the MPC")
             return False
         if L.recording:
             self.message.emit("The MPC is recording: no changes now")
@@ -1246,7 +1246,7 @@ class LiveSeq(QObject):
         """None when add / remove / move can run now, otherwise the reason (one line for the status bar)."""
         L = self.link
         if not L.allow_writes:
-            return "LIVE EDIT is off: switch it on (top right) to change notes on the MPC"
+            return "LIVE EDIT is off: switch it on (top bar) to change notes on the MPC"
         if L.recording:
             return "The MPC is recording: no changes now"
         if L.playing:
@@ -2411,7 +2411,7 @@ class LiveGrid(GridView):
     def _can_edit(self, what):
         """LIVE EDIT on, not recording, no write running? Otherwise say why (refused) and return False."""
         if not self.link.allow_writes:
-            self.refused.emit(f"{what}: switch LIVE EDIT on (top right) to change notes on the MPC")
+            self.refused.emit(f"{what}: switch LIVE EDIT on (top bar) to change notes on the MPC")
         elif self.link.recording:
             self.refused.emit("The MPC is recording: no changes now")
         elif self.busy:
@@ -3021,7 +3021,7 @@ class LiveGrid(GridView):
 
     def _edit_why(self):
         if not self.link.allow_writes:
-            return "Switch LIVE EDIT on (top right) to change notes on the MPC"
+            return "Switch LIVE EDIT on (top bar) to change notes on the MPC"
         if self.link.recording:
             return "The MPC is recording: no changes now"
         if self.busy:
@@ -3461,6 +3461,7 @@ class TrackRow(QWidget):
 class SeqTrackPage(QWidget):
     message = Signal(str)
     logged = Signal(str)
+    live_changed = Signal(bool)   # LIVE EDIT switched (from anywhere): the master button in the top bar follows
     journaled = Signal(object)    # LiveSeq's journal entry of a change on the MPC (the main window puts it in HISTORY)
 
     def __init__(self, link, parent=None):
@@ -4005,6 +4006,7 @@ class SeqTrackPage(QWidget):
         self.link.allow_writes = on
         self._writes_label()
         self.pads._enable()
+        self.live_changed.emit(on)
         self.logged.emit("LIVE EDIT on: changes go straight into the MPC" if on else "LIVE EDIT off (view only)")
         self.message.emit("LIVE EDIT on: mutes, pad settings and notes (velocity, length) change the MPC right away (its memory, "
                           "not the card: SAVE on the MPC to keep them)" if on else "LIVE EDIT off: the app only watches the MPC")
@@ -4047,7 +4049,7 @@ class SeqTrackPage(QWidget):
             f"QPushButton:checked {{ color: {C['danger']}; border-color: {C['danger']}; background: #3a1612; }}")
         self.writes.setToolTip("ON: mute buttons (and later edits) change the MPC's memory right away. Nothing is "
                                "written to the card or flash: save on the MPC to keep changes.\n"
-                               "OFF: the app only watches. Start with --live-writes to have it ON from the start.")
+                               "OFF: the app only watches. Always OFF when the app starts (--live-writes = ON from the start).")
 
     def _prefetch_targets(self):
         """After every walk of the sequence list: the sequences not in the cache yet, nearest to the MPC's first
@@ -4349,7 +4351,7 @@ class SeqTrackPage(QWidget):
 
     def _tempo_turned(self, _v):
         if not self.link.allow_writes:
-            self.message.emit("LIVE EDIT is off: switch it on (top right) to change the tempo on the MPC")
+            self.message.emit("LIVE EDIT is off: switch it on (top bar) to change the tempo on the MPC")
             self._header()                         # back to what the MPC has
             return
         self._tempo_timer.start()
@@ -4372,7 +4374,7 @@ class SeqTrackPage(QWidget):
     # ---- sequence length (LiveSeq.set_length; shortening removes the notes after the new end first, via v13)
     def _bars_turned(self, _v):
         if not self.link.allow_writes:
-            self.message.emit("LIVE EDIT is off: switch it on (top right) to change the length on the MPC")
+            self.message.emit("LIVE EDIT is off: switch it on (top bar) to change the length on the MPC")
             self._header()
             return
         self._bars_timer.start()
@@ -4492,7 +4494,7 @@ class SeqTrackPage(QWidget):
         then the tempo bytes the list read -> new. Fine while playing (a tempo POKE plays from the next loop)."""
         L, lst = self.link, self.seqs.lst
         if not L.allow_writes:
-            self.message.emit("LIVE EDIT is off: switch it on (top right) to fix the tempo on the MPC")
+            self.message.emit("LIVE EDIT is off: switch it on (top bar) to fix the tempo on the MPC")
             return
         if L.recording:
             self.message.emit("The MPC is recording: no changes now")
@@ -4539,7 +4541,7 @@ class SeqTrackPage(QWidget):
         if not seq:
             return
         if not self.link.allow_writes:
-            self.message.emit("LIVE EDIT is off: switch it on (top right) to rename on the MPC")
+            self.message.emit("LIVE EDIT is off: switch it on (top bar) to rename on the MPC")
             return
         name = self._ask_name("Rename sequence", seq["name"])
         if name is not None and name.strip() != seq["name"]:
@@ -4696,7 +4698,7 @@ class SeqTrackPage(QWidget):
         """None when the track list's menu may change a track on the MPC now (rename, program), else why not. Both
         are fine while the MPC plays (only the track record changes, like a mute)."""
         if not self.link.allow_writes:
-            return "LIVE EDIT is off: switch it on (top right) to change tracks on the MPC"
+            return "LIVE EDIT is off: switch it on (top bar) to change tracks on the MPC"
         if self.link.recording:
             return "The MPC is recording: no changes now"
         return None
@@ -4706,7 +4708,7 @@ class SeqTrackPage(QWidget):
         if not tr:
             return
         if not self.link.allow_writes:
-            self.message.emit("LIVE EDIT is off: switch it on (top right) to rename on the MPC")
+            self.message.emit("LIVE EDIT is off: switch it on (top bar) to rename on the MPC")
             return
         name = self._ask_name(f"Rename track {num:02d}", tr["name"])
         if name is not None and name.strip() != tr["name"]:
@@ -4781,7 +4783,7 @@ class SeqTrackPage(QWidget):
         """None when new / copy / delete can run now, otherwise the reason (shown greyed out in the menu)."""
         L = self.link
         if not L.allow_writes:
-            return "LIVE EDIT is off: switch it on (top right) to change sequences on the MPC"
+            return "LIVE EDIT is off: switch it on (top bar) to change sequences on the MPC"
         if L.recording:
             return "The MPC is recording: no changes now"
         if L.playing:          # (the app's PLAY reading can lag ~1 s; the MPC checks again itself and refuses)
@@ -5108,7 +5110,7 @@ class SeqTrackPage(QWidget):
         if not seq:
             return False
         if not self.link.allow_writes:
-            self.message.emit("LIVE EDIT is off: switch it on (top right) to solo on the MPC")
+            self.message.emit("LIVE EDIT is off: switch it on (top bar) to solo on the MPC")
             return False
         if self.live._mw:                         # still writing the previous change: do this one right after
             self._solo_pending = set(new)
@@ -5726,7 +5728,7 @@ class SeqTrackPage(QWidget):
         if not notes or not seq:
             return
         if not self.link.allow_writes:
-            self.message.emit(f"LIVE EDIT is off: switch it on (top right) to {how} notes on the MPC")
+            self.message.emit(f"LIVE EDIT is off: switch it on (top bar) to {how} notes on the MPC")
             return
         why = self.live.can_edit_structure() if how == "copy" else None     # None = can add notes now
         if why:

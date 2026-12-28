@@ -85,7 +85,7 @@ class SynthLink(QObject):
         if not self.ready:
             return "the synth is not loaded on the MPC"
         if not self.link.allow_writes:
-            return "LIVE EDIT is off (switch it on in SEQ + TRACK)"
+            return "LIVE EDIT is off (switch it on in the top bar)"
         return None
 
     # ---- reading
@@ -630,7 +630,7 @@ class SynthPage(QWidget):
         seq = (f"To sequence it: on the MPC, set a track to type MIDI, channel {'1–16 (any)' if ch == 'ALL' else ch}."
                if ch != "OFF" else "Channel OFF: no MPC track plays the synth.")
         self.hint.setText("Keyboard: Z S X D C … = first octave, Q 2 W 3 E … = second, Esc = panic. One note at a time.  " + seq
-                          + ("" if self.link.allow_writes else "  View only: switch LIVE EDIT on in SEQ + TRACK."))
+                          + ("" if self.link.allow_writes else "  View only: switch LIVE EDIT on in the top bar."))
         self.keys.update()
 
     # ---- playing

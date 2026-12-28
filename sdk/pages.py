@@ -355,7 +355,10 @@ class PageAddon(Page, Addon):
         # valori iniziali (una volta: la scratch e' azzerata da init_scratch, INIT segnala)
         INIT = LOAD_SCRATCH + 0x10
         ld(m, INIT, 2); a.tst_rr(2, 2); di = m.newlabel('di'); m.bf_far(di)
-        for slot, val in self.defaults.items(): sti(m, val, slot)
+        for i_, (slot, val) in enumerate(self.defaults.items()):
+            sti(m, val, slot)
+            if getattr(self, 'slot_pool_every', 0) and i_ % self.slot_pool_every == self.slot_pool_every - 1:
+                m.pool_jump()                   # duncehat 2026-12-28, opt-in: many slots = pool out of reach (MIDI Screen v21)
         for p in self._pages():
             if p.init_fn: a.ns = p.ns; p.init_fn(m); a.ns = ''
         sti(m, 1, INIT); a.deflabel(di)

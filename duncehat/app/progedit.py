@@ -8,7 +8,8 @@ Map found with tools/prog_probe.py on Rufus' MPC500 (2026-12-12, see the probe a
     pad record:  4 sample layers x 0x18 (name 16 B, +0x11 level, +0x14 tune s16 in cents, +0x16 play mode),
                  then +0x62 poly/mono, +0x63 mute group, +0x66 attack, +0x67 decay, +0x68 decay mode,
                  +0x6B velocity -> level depth, +0x71 filter type, +0x72 filter freq, +0x73 resonance,
-                 +0x90 pan (0 left, 50 centre; one per pad, not per layer)
+                 +0x90 pan (0 left, 50 centre; one per pad, not per layer), +0x92 Eff send (0 Off, 1 FX1, 2 FX2),
+                 +0x93 Eff send level 0..100 (fx-findings-2026-12-28: the OS's setters only clamp + store)
     +0x1ED8      pad -> note (48 B)       (all confirmed with the probe, 2026-12-12, two sessions)
 
 Two parts, like seqtrack.py:
@@ -43,8 +44,10 @@ FIELDS = {
     "freq":   ("pad", 0x72, "u8", 0, 100, "Filter freq"),
     "res":    ("pad", 0x73, "u8", 0, 100, "Resonance"),
     "pan":    ("pad", 0x90, "u8", 0, 100, "Pan"),         # 0 = left, 50 = centre (probe 2026-12-12), 100 = right?
+    "fxlevel": ("pad", 0x93, "u8", 0, 100, "Eff send level"),   # EFFECT mode "Send level" (fx-findings 2026-12-28)
     # choices: (where, offset, "enum", {value: text}, None, label). "?" = value not seen on the MPC yet
     "play":   ("layer", 0x16, "enum", {0: "One shot", 1: "Note on"}, None, "Play mode"),
+    "fxsend": ("pad", 0x92, "enum", {0: "Off", 1: "FX1", 2: "FX2"}, None, "Eff send"),   # EFFECT mode "Send"
     "voice":  ("pad", 0x62, "enum", {0: "Poly", 1: "Mono"}, None, "Voice"),
     "mgroup": ("pad", 0x63, "enum", {0: "Off", **{k: str(k) for k in range(1, 33)}}, None, "Mute group"),
     "dmode":  ("pad", 0x68, "enum", {0: "End", 1: "Start"}, None, "Decay mode"),
@@ -273,7 +276,7 @@ class ProgLive(QObject):
         self._dbg(f"write asked: {name} layer {layer + 1} = {value} (LIVE EDIT {L.allow_writes}, "
                   f"program {self.prog}, pad record {'yes' if self.rec else 'NOT READ'})")
         if not L.allow_writes:
-            self.message.emit("LIVE EDIT is off: switch it on (top right) to change the MPC")
+            self.message.emit("LIVE EDIT is off: switch it on (top bar) to change the MPC")
             return False
         if L.recording:
             self.message.emit("The MPC is recording: no changes now")
@@ -571,7 +574,7 @@ class PadPanel(QWidget):
         browsing = self.live.browsing
         on = self.link.allow_writes and self.live.rec is not None and not browsing
         tip = ("Another program than the MPC's: read-only (pick \"The MPC's program\" to edit)" if browsing
-               else "Switch LIVE EDIT on (top right) to change the MPC from here")
+               else "Switch LIVE EDIT on (top bar) to change the MPC from here")
         for w in self.ctrl.values():
             w.setEnabled(on)
             w.setToolTip("" if on else tip)

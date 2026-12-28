@@ -8,6 +8,8 @@ Checks: 1. Card → PC from the main page: the app goes to LOAD (MODE + PAD 2), 
         3. Windows refuses the lock (a file open): no EXIT at all, the MPC keeps the USB mode
         4. no drive mounted on this PC: EXIT straight away
         5. refused: MIDI Screen older than v16, recording; nothing sent
+        6. the MPC takes the card back itself (v21 DO IT on the unit): the drive goes away, the button flips back to
+           Card → PC and HISTORY gets a line, without a single SysEx; the next click is Card → PC again
 """
 import os
 import sys
@@ -116,5 +118,20 @@ btn.click(); app.processEvents()
 assert not usbops and not ctl.busy and "recording" in said[-1]
 win.link.rec = False
 print("ok 5 refused without sending: MIDI Screen older than v17, recording")
+
+# 6. DO IT on the MPC (v21): the card leaves Windows without our Card → MPC
+logged = []
+ctl.logged.connect(logged.append)
+btn.click(); wait(lambda: not ctl.busy, "to PC for 6")
+assert ctl.on and btn.text() == "Card → MPC"
+del usbops[:]
+mpc.usb_on, mpc.ls_mode = False, 0                   # what v21 does on the MPC...
+ctl.fake_drive = False                               # ...and Windows loses the drive
+wait(lambda: btn.text() == "Card → PC", "button flips back", secs=4)
+assert not usbops and not ctl.on and ctl.drive is None, usbops
+assert "is gone" in said[-1] and logged and "is gone" in logged[-1], (said[-1], logged)
+btn.click(); wait(lambda: not ctl.busy, "to PC after 6")
+assert usbops[-1] == P.UOP_ENTER and ctl.on and mpc.usb_on, usbops
+print("ok 6 MPC took the card back (DO IT on the unit): button back to Card → PC, logged, no SysEx; next click = Card → PC")
 win.close()
 print("ALL OK")

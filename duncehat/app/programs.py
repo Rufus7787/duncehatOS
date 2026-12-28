@@ -699,7 +699,7 @@ class ProgramsView(QWidget):
         if not L.connected:
             return False, "The MPC is not connected"
         if not L.allow_writes:
-            return False, "LIVE EDIT is off: switch it on (top right) to trim on the MPC"
+            return False, "LIVE EDIT is off: switch it on (top bar) to trim on the MPC"
         if L.recording:
             return False, "The MPC is recording: no changes now"
         if self.live.browsing:

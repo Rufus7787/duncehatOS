@@ -928,6 +928,10 @@ class SamplePage(QWidget):
     def _toggle_live(self, on):
         if self.set_live:
             self.set_live(on)
+        self.live_switched()
+
+    def live_switched(self):
+        """LIVE EDIT changed (here, or the master button in the top bar: duncehat.py connects it)."""
         self._sync_live_btn()
         self.livepads._enable()
         self.programs._head()

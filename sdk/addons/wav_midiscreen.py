@@ -29,6 +29,7 @@
 #     20 SEQ_OP (v14, duncehat): new / copy / delete a sequence with the OS's own routines (see the v14 block below)
 #     22 TRACK_OP (v15, duncehat): mute / solo a track, the MPC's solo switch, page redraw (see the v15 block below)
 #     24 USB_OP (v16, duncehat): LOAD page USB mode on / off without pulling the cable (see the v16 block below)
+#        v21: also the MPC's own DO IT (12 LEVELS, blinking) ends USB mode on the unit, cable in (see ukey_subs)
 #     28 PEEK7 / 2A HASH (v18, duncehat): fast reads (packed7, up to 63 B) + a hash of a memory range (see fast_subs)
 #     2C SEQ_DUMP (v19, duncehat): sequence events, each sent as only the bytes that differ from the event before
 #   Una risposta alla volta (il Mac aspetta prima di mandare la richiesta dopo); parte appena c'e' posto nella coda TX.
@@ -58,6 +59,7 @@ assert 9 + 4 * CPP <= 64 and max(PKT_D, PKT_W, PKT_T) <= 64     # BUF = 64 byte
 pg = PageAddon("midiscr1", open_press=None)
 pg.other_menu("MIDI Screen")
 pg.far_hend = True                 # v8: codice > 4 KB (helper e handler con salti assoluti)
+pg.slot_pool_every = 32            # v21: 160+ slots: a literal pool every 32 start values (pages.py, opt-in)
 ONS = pg.choice("MIDI SCREEN ", 0, 0, ["OFF", "ON"], default=1)
 CNTL = pg.dlabel(0, 1, 16)
 SENT, SKIP, SEQ, LASTF, RR, DISPF, TRIMF, WAVEF = [pg.alloc_slot() for _ in range(8)]
@@ -68,7 +70,7 @@ MBSEQ, CPART, CACT, CN, CHOPF = [pg.alloc_slot() for _ in range(5)]   # tagli: s
 pg.defaults[MBSEQ] = -1
 LASTCUR, PSEQ = pg.alloc_slot(), pg.alloc_slot(default=-1)   # cursore mandato, contatore ascolto mandato
 RXQ, RXQ_END, RXWR = 0x8848CBF8, 0x8848CC77, 0x881C067C
-VER = 19                  # v19: SEQ_DUMP (events as byte differences, ~2.4x fewer bytes than PEEK7).  v18: PEEK7 (packed7 PEEK, 63 B) + HASH (FNV-1a of a range) for fast app loads.  v17: USB_OP writes the USB control register like JJOS (2nd connect works). v16: USB_OP (USB mode on / off without a cable pull).  v15: TRACK_OP (mute / solo / solo switch / redraw with the OS's own routines).  v13 (duncehat fork): NOTE_ADD / NOTE_DEL / NOTE_MOVE, see note_subs (v12: TX copy in pieces)
+VER = 21                  # v21: DO IT on the MPC ends USB mode (cable stays in).  v20: PARAM_OP (OS parameter manager get / set: EFFECT mode + unit settings, with the DSP update).  v19: SEQ_DUMP (events as byte differences, ~2.4x fewer bytes than PEEK7).  v18: PEEK7 (packed7 PEEK, 63 B) + HASH (FNV-1a of a range) for fast app loads.  v17: USB_OP writes the USB control register like JJOS (2nd connect works). v16: USB_OP (USB mode on / off without a cable pull).  v15: TRACK_OP (mute / solo / solo switch / redraw with the OS's own routines).  v13 (duncehat fork): NOTE_ADD / NOTE_DEL / NOTE_MOVE, see note_subs (v12: TX copy in pieces)
 DIN_CHUNK = 16            # bytes copied per blocked stretch (v11: the whole packet, up to 70 B)
 # v8 (2026-10-16) VISTE (docs/PROTOCOL.md §4.2): ogni vista viva della cassetta B+VBOX_OFF (battito < VALIVE) e' mandata
 #   quando il suo seq cambia e ogni VKEEP:  F0 7D 30 vista ver seq parte nparti <packed7 di <= VPART_B byte> chk F7
@@ -554,6 +556,80 @@ def trk_subs(m):
     a.movl_pool('ms_chk', 2); a.jmp(2); a.nop()
     m.pool_jump()
 
+# v20 (duncehat, 2026-12-28) PARAMS: get / set any EFFECT (group 8) or unit (group 1) setting with the OS's own parameter
+#   manager 0x884E5CD0, the same call the MPC's pages make when the DATA wheel turns a field. The effect setters store
+#   the value AND update the DSP (EQ / comp coefficients, C_FX::Connect* on a type change, set load), which a plain POKE
+#   of the effect-set record never does. Firmware RE: claude/fx-findings-2026-12-28.md (ids, offsets, ranges). The OS
+#   clamps the value itself; the reply gives the value read back afterwards. Runs from the main loop like the page.
+#     26 PARAM_OP F0 7D 26 id op i0 i1 i2 v0 v1 v2 chk F7   op 1 GET, 2 SET (then GET); param = i0 | i1<<7 | i2<<14
+#                                                          (group << 16 | id, group 1 or 8, id > 0); value = the same
+#                                                          21 bits, two's complement (-60 = 0x1FFFC4)
+#   reply F0 7D 27 id status v0 v1 v2 chk F7: status 0 ok, 3 bad request, 10 the OS did not take the id; value as above.
+#   NB the OS clamps values, but an FX type out of range becomes OFF (0): the app clamps types itself.
+#   After a SET the current page is redrawn (the MPC's LCD shows the new value at once).
+PARAM_OP, PRM_LEN = 0x26, 11                                       # RXN = 7D 26 id op i0 i1 i2 v0 v1 v2 chk
+POP_GET, POP_SET = 1, 2
+OS_PARAM, PM_GET, PM_SET = 0x884E5CD0, 0x10, 0x11                   # msg {u32 cmd, s32 value, u32 0, u32 id}
+PRM_GROUPS = (1, 8)
+ST_NOPRM = 10
+PMSG = [pg.alloc_buf(16) + 4 * i for i in range(1)][0]
+PMSG = [PMSG + 4 * i for i in range(4)]                            # 16 contiguous bytes (alloc_buf: no per-slot init code)
+
+def prm_subs(m):
+    """v20: ms_prm = PARAM_OP (continues ms_cmd's dispatcher: r10 = reply, after F0 7D 27 id). OS calls keep r8-r14:
+    r8 = param id, r9 = value, r11 = op, r14 = status. Ends at ms_chk."""
+    a = m.a
+    e_bad, e_nop, rep_, get_ = [m.newlabel(x) for x in ('pbad', 'pnop', 'prep', 'pget')]
+    def os_call(addr): m.imm32(addr, 2); a.jsr(2); a.nop()
+    def rxb(off, rd): m.imm32(RXBUF + off, 1); a.movb_ld(1, rd); a.extu_b(rd, rd)
+    def rx21(off, rd):                                                   # rd = b0 | b1 << 7 | b2 << 14 (r0, r1 used)
+        rxb(off, rd); rxb(off + 1, 0); a.shll8(0); a.shlr(0); a.or_rr(0, rd)
+        rxb(off + 2, 0); a.shll16(0); a.shlr2(0); a.or_rr(0, rd)
+    def msg(cmd, vreg):                                                  # PMSG = {cmd, value, 0, id}; r4 = PMSG
+        m.imm32(PMSG[0], 4); a.mov_imm(cmd, 0); a.movl_st(0, 4)
+        a.mov_rm_rn(4, 1); a.add_imm(4, 1)
+        if vreg is None: a.mov_imm(0, 0); a.movl_st(0, 1)
+        else: a.movl_st(vreg, 1)
+        a.add_imm(4, 1); a.mov_imm(0, 0); a.movl_st(0, 1); a.add_imm(4, 1); a.movl_st(8, 1)
+
+    a.deflabel('ms_prm')
+    ld(m, RXN, 0); a.mov_imm(PRM_LEN, 1); a.cmpeq(1, 0); m.bf_far(e_bad)
+    m.imm32(RXBUF + 1, 1); a.mov_imm(0, 3); a.mov_imm(PRM_LEN - 2, 4)                  # chk = XOR RXBUF[1..9] & 0x7F
+    xl = m.newlabel('pxl'); a.deflabel(xl)
+    a.movb_ld(1, 0); a.extu_b(0, 0); a.xor_rr(0, 3); a.add_imm(1, 1); a.dt(4); a.bf_lbl(xl)
+    a.movb_ld(1, 4); a.extu_b(4, 4); a.mov_rm_rn(3, 0); a.and_imm(0x7F); a.cmpeq(4, 0); m.bf_far(e_bad)
+    rxb(3, 11); rx21(4, 8); rx21(7, 9)
+    for _ in range(11): a.shll(9)                                        # sign-extend the value from bit 20
+    for _ in range(11): a.shar(9)
+    m.pool_jump()
+    a.mov_rm_rn(8, 0); a.extu_w(0, 0); a.tst_rr(0, 0); m.bt_far(e_bad)                  # id 0 = nothing
+    a.mov_rm_rn(8, 0); a.shlr16(0)
+    ok_g = m.newlabel('pgok')
+    a.mov_imm(PRM_GROUPS[0], 1); a.cmpeq(1, 0); a.bt_lbl(ok_g)
+    a.mov_imm(PRM_GROUPS[1], 1); a.cmpeq(1, 0); m.bf_far(e_bad)
+    a.deflabel(ok_g)
+    m.pool_jump()
+    a.mov_imm(POP_GET, 0); a.cmpeq(0, 11); m.bt_far(get_)
+    a.mov_imm(POP_SET, 0); a.cmpeq(0, 11); m.bf_far(e_bad)
+    msg(PM_SET, 9); os_call(OS_PARAM); a.tst_rr(0, 0); m.bt_far(e_nop)
+    os_call(OS_GUI); a.mov_rm_rn(0, 4); a.mov_imm(1, 5); os_call(OS_REDRAW)               # the MPC's page shows it
+    m.pool_jump()
+    a.deflabel(get_)
+    msg(PM_GET, None); os_call(OS_PARAM); a.tst_rr(0, 0); m.bt_far(e_nop)
+    m.imm32(PMSG[1], 1); a.movl_ld(1, 9); a.mov_imm(ST_OK, 14)
+    a.movl_pool(rep_, 2); a.jmp(2); a.nop()
+    m.pool_jump()
+    for lbl, st_ in ((e_bad, ST_BAD), (e_nop, ST_NOPRM)):
+        a.deflabel(lbl); a.mov_imm(st_, 14); a.mov_imm(0, 9); a.movl_pool(rep_, 2); a.jmp(2); a.nop()
+    m.pool_jump()
+    a.deflabel(rep_)                                                                      # status, value in 3 x 7 bits
+    a.movb_st(14, 10); a.add_imm(1, 10)
+    a.mov_rm_rn(9, 0); a.and_imm(0x7F); a.movb_st(0, 10); a.add_imm(1, 10)
+    a.mov_rm_rn(9, 0); a.shlr2(0); a.shlr2(0); a.shlr2(0); a.shlr(0); a.and_imm(0x7F); a.movb_st(0, 10); a.add_imm(1, 10)
+    a.mov_rm_rn(9, 0); a.shlr8(0); a.shlr2(0); a.shlr2(0); a.shlr2(0); a.and_imm(0x7F); a.movb_st(0, 10); a.add_imm(1, 10)
+    a.movl_pool('ms_chk', 2); a.jmp(2); a.nop()
+    m.pool_jump()
+
 # v16 (duncehat, 2026-12-23) USB: switch the LOAD page's USB mode on / off from the app, WITHOUT pulling the cable.
 #   Firmware RE (claude/usb-findings-2026-12-23.md): the MPC500 has no separate USB page. USB is function 3 of the
 #   LOAD page's Type field (byte 0x881C3F5C: 0 Load, 1 Save, 2 Delete, 3 USB, 4 Format). Its "changed" handler
@@ -580,6 +656,29 @@ USB_REG1 = 0xA4000241                                              # bit 3 = cab
 #   0x884F2ABA also clears bit 1 and sets bit 0).
 USB_CTRL, USB_CTRL_ON, USB_CTRL_OFF = 0xA4000234, 1, 2
 PAGE_HANDLER_OFF = 0x30                                            # page object +0x30 = its event handler
+# v21 (duncehat, 2026-12-28) DO IT on the MPC itself ends USB mode, cable in (Rufus: "so I don't have to yank the cable").
+#   The LOAD page throws every key away while the cable bit is set (0x884D40D6), so the page never sees it. But the key
+#   still goes through the OS's button object first (12 LEVELS -> 0x884E8552): with DO IT on (INPUT_OBJ+0x9C) the press
+#   passes the debounce 0x884E869A, which writes the time to INPUT_OBJ+0xB0. That stamp is our signal: no OS code or
+#   page pointer is changed. ms_ukey, every fire:
+#     not LOAD page / USB off / Type != USB  -> forget everything
+#     DO IT off (OS cleared it) or not armed -> ENABLE_DOIT (12 LEVELS blinks = "press me"), remember the stamp
+#     stamp changed                          -> press seen: remember the frame
+#     press seen, >= UK_DELAY frames ago AND the OS event queue empty -> leave USB exactly like USB_OP EXIT
+#   Why wait for the empty queue: the DO IT event the press posted is still in the queue for a moment. After our exit
+#   (Type = Load, soft disconnect) keys are no longer thrown away, and a late DO IT on Load would LOAD the selected file
+#   (0x884D3A48: mode 0 Load / 1 Save / 2 Delete / 4 Format; mode 3 USB = nothing). With the queue empty it is gone.
+#   Same as pulling the cable: eject the drive in Windows first (or at least wait until a copy has finished).
+#   USB_OP STATUS flags bit 3 = DO IT armed.
+UK_ARM, UK_TS, UK_T0, UK_N = pg.alloc_slot(), pg.alloc_slot(), pg.alloc_slot(), pg.alloc_slot()
+# v21b (HW 2026-12-28, Rufus: after the DO IT exit it "doesn't want to reconnect"): our exits leave USB_CTRL at 2 (off,
+#   so the PC sees the unplug), and the OS's own USB start (Type -> USB with the wheel) never writes 1 again: the MPC
+#   says Connected, the PC sees nothing (the v17 problem). UK_OFF = 1 after any write of 2 by us; ms_ukey writes 1 as soon
+#   as it sees USB mode on while UK_OFF is set. USB_OP ENTER writes 1 itself and clears it.
+UK_OFF = pg.alloc_slot()
+IN_DOIT, IN_STAMP = 0x88483FDC + 0x9C, 0x88483FDC + 0xB0         # INPUT_OBJ: DO IT on, last accepted press (ticks)
+OS_ENABLE_DOIT = 0x884E7372                                        # (r4 = INPUT_OBJ, r5 = 1): sets +0x9C, blinks LED 10
+UK_DELAY = 4410                                                    # audio frames = 100 ms after the press
 
 def usb_subs(m):
     """v16: ms_usb = USB_OP (continues ms_cmd's dispatcher: r10 = reply, after F0 7D 25 id). OS calls keep r8-r14:
@@ -630,6 +729,7 @@ def usb_subs(m):
     a.mov_imm(USB_CTRL_ON, 0); a.mov_imm(LS_MODE_USB, 2); a.cmpeq(2, 13); a.bt_lbl(on_)
     a.mov_imm(USB_CTRL_OFF, 0)
     a.deflabel(on_); a.movw_st(0, 1)
+    a.shlr(0); st(m, 0, UK_OFF)                                                       # v21b: 2 -> 1, 1 -> 0
     m.imm32(LS_MODE, 1); a.movb_st(13, 1)
     a.add_imm(-8, 15)
     a.mov_imm(18, 0); a.movw_st(0, 15); a.mov_rm_rn(15, 1); a.add_imm(2, 1); a.mov_imm(0, 0); a.movw_st(0, 1)
@@ -648,9 +748,56 @@ def usb_subs(m):
     m.imm32(LS_USBON, 1); a.movl_ld(1, 3); a.tst_rr(3, 3); a.movt(3); a.mov_imm(1, 0); a.xor_rr(0, 3)   # bit 0
     m.imm32(USB_REG1, 1); a.movb_ld(1, 0); a.and_imm(8); a.shlr2(0); a.or_rr(0, 3)                    # bit 1
     a.mov_rm_rn(12, 0); a.shll2(0); a.or_rr(0, 3)                                                       # bit 2
+    ld(m, UK_ARM, 0); a.shll2(0); a.shll(0); a.or_rr(0, 3)                                              # bit 3 (v21)
     a.movb_st(3, 10); a.add_imm(1, 10)
     m.imm32(LS_MODE, 1); a.movb_ld(1, 0); a.and_imm(0x7F); a.movb_st(0, 10); a.add_imm(1, 10)
     a.movl_pool('ms_chk', 2); a.jmp(2); a.nop()
+    m.pool_jump()
+
+def ukey_subs(m):
+    """v21: ms_ukey = the MPC's own DO IT ends USB mode (see the v21 block above). Subroutine, uses r0-r7 only."""
+    a = m.a
+    off, done, wait, seen, arm = [m.newlabel(x) for x in ('ukoff', 'ukdn', 'ukwt', 'uksn', 'ukarm')]
+    def os_call(addr): m.imm32(addr, 2); a.jsr(2); a.nop()
+    a.deflabel('ms_ukey'); a.stsl_pr()
+    m.imm32(EVQ + 0x68, 1); a.movl_ld(1, 0); a.tst_rr(0, 0); m.bt_far(off)              # LOAD page open?
+    a.movl_ld_disp(0, PAGE_HANDLER_OFF, 0); m.imm32(LS_HANDLER, 1); a.cmpeq(1, 0); m.bf_far(off)
+    m.imm32(LS_USBON, 1); a.movl_ld(1, 0); a.tst_rr(0, 0); m.bt_far(off)                 # USB on, Type = USB
+    m.imm32(LS_MODE, 1); a.movb_ld(1, 0); a.extu_b(0, 0); a.mov_imm(LS_MODE_USB, 2); a.cmpeq(2, 0); m.bf_far(off)
+    nof = m.newlabel('uknof'); ld(m, UK_OFF, 0); a.tst_rr(0, 0); a.bt_lbl(nof)          # v21b: USB on by the OS itself
+    m.imm32(USB_CTRL, 1); a.mov_imm(USB_CTRL_ON, 0); a.movw_st(0, 1); sti(m, 0, UK_OFF)  #   after our off: on again
+    a.deflabel(nof)
+    m.pool_jump()
+    ld(m, UK_T0, 3); a.tst_rr(3, 3); m.bf_far(wait)                                     # a press is waiting
+    ld(m, UK_ARM, 0); a.tst_rr(0, 0); m.bt_far(arm)
+    ld(m, UK_TS, 4); m.imm32(IN_STAMP, 2); a.movl_ld(2, 0); a.cmpeq(4, 0); m.bf_far(seen)
+    m.imm32(IN_DOIT, 2); a.movl_ld(2, 0); a.tst_rr(0, 0); m.bf_far(done)                 # still armed: nothing to do
+    m.pool_jump()
+    a.deflabel(arm)                                                                       # DO IT on, stamp remembered
+    m.imm32(0x88483FDC, 4); a.mov_imm(1, 5); os_call(OS_ENABLE_DOIT)
+    m.imm32(IN_STAMP, 2); a.movl_ld(2, 0); st(m, 0, UK_TS); sti(m, 1, UK_ARM)
+    a.movl_pool(done, 2); a.jmp(2); a.nop()
+    m.pool_jump()
+    a.deflabel(seen)                                                                      # pressed: wait, then leave
+    m.imm32(FRAMES, 1); a.movl_ld(1, 0); a.mov_imm(1, 1); a.or_rr(1, 0); st(m, 0, UK_T0)  # (| 1: never 0)
+    a.movl_pool(done, 2); a.jmp(2); a.nop()
+    m.pool_jump()
+    a.deflabel(wait)                                                                      # r3 = frame of the press
+    m.imm32(FRAMES, 1); a.movl_ld(1, 0); a.sub(3, 0); m.imm32(UK_DELAY, 1); a.cmphs(1, 0); m.bf_far(done)
+    m.imm32(EVQ, 1); a.movl_ld_disp(1, 4, 0); a.movl_ld_disp(1, 8, 2); a.cmpeq(0, 2); m.bf_far(done)   # queue empty?
+    sti(m, 0, UK_T0); sti(m, 0, UK_ARM); ld(m, UK_N, 0); a.add_imm(1, 0); st(m, 0, UK_N)
+    m.imm32(USB_CTRL, 1); a.mov_imm(USB_CTRL_OFF, 0); a.movw_st(0, 1); sti(m, 1, UK_OFF)  # v17: off before the stop
+    m.imm32(LS_MODE, 1); a.mov_imm(0, 0); a.movb_st(0, 1)                                 # Type = Load
+    a.add_imm(-8, 15)
+    a.mov_imm(18, 0); a.movw_st(0, 15); a.mov_rm_rn(15, 1); a.add_imm(2, 1); a.mov_imm(0, 0); a.movw_st(0, 1)
+    a.mov_imm(0, 0); a.movl_st_disp(0, 4, 15)
+    a.mov_imm(0, 4); a.mov_rm_rn(15, 5); os_call(LS_FIELD)                                # USB leave, remount, file list
+    a.add_imm(8, 15)
+    os_call(OS_GUI); a.mov_rm_rn(0, 4); a.mov_imm(1, 5); os_call(OS_REDRAW)
+    a.movl_pool(done, 2); a.jmp(2); a.nop()
+    m.pool_jump()
+    a.deflabel(off); sti(m, 0, UK_ARM); sti(m, 0, UK_T0)
+    a.deflabel(done); a.ldsl_pr(); a.rts(); a.nop()
     m.pool_jump()
 
 # v18 (duncehat, 2026-12-23) FAST READS. The app's loads were limited by PEEK's nibble format: 32 data bytes = 70 B on
@@ -1015,6 +1162,10 @@ def inactive_and_subs(m):
     c18 = m.newlabel('c18'); a.mov_imm(0x18, 0); a.cmpeq(0, 13); m.bt_far(c18)
     a.mov_imm(0x40, 0); a.cmpeq(0, 13); n40 = m.newlabel('n40'); a.bf_lbl(n40); a.movl_pool('ms_act', 2); a.jmp(2); a.nop()   # lontano: salto assoluto
     a.deflabel(n40)
+    m.pool_jump()
+    npr = m.newlabel('npr'); a.mov_imm(PARAM_OP, 0); a.cmpeq(0, 13); a.bf_lbl(npr)        # v20: PARAM_OP
+    a.movl_pool('ms_prm', 2); a.jmp(2); a.nop()
+    a.deflabel(npr)
     nus = m.newlabel('nus'); a.mov_imm(USB_OP, 0); a.cmpeq(0, 13); a.bf_lbl(nus)          # v16: USB_OP
     a.movl_pool('ms_usb', 2); a.jmp(2); a.nop()
     a.deflabel(nus)
@@ -1107,6 +1258,7 @@ def inactive_and_subs(m):
     a.deflabel(rpk); sti(m, 0, REPLEN)
     a.deflabel(nrp)
     call(m, 'ms_rx')
+    call(m, 'ms_ukey'); m.pool_jump()                                                     # v21: DO IT ends USB mode
     ld(m, REPLEN, 5); a.tst_rr(5, 5); nrq = m.newlabel('nrq'); m.bt_far(nrq)              # risposta nuova: subito se c'e' posto
     m.imm32(REPBUF, 4); ld(m, REPSRC, 0); a.tst_rr(0, 0); rqd = m.newlabel('rqd'); rqk = m.newlabel('rqk'); a.bt_lbl(rqd)
     call(m, 'ms_usbpush'); a.tst_rr(0, 0); m.bt_far(nrq); a.bra_lbl(rqk); a.nop()
@@ -1350,7 +1502,9 @@ def inactive_and_subs(m):
     note_subs(m)
     seq_subs(m)
     trk_subs(m)
+    prm_subs(m)
     usb_subs(m)
+    ukey_subs(m)
     fast_subs(m)
     a.deflabel('ms_end')
 pg.on_inactive(inactive_and_subs)
@@ -2152,23 +2306,25 @@ if __name__ == '__main__':
     assert fw_w(LS_HANDLER) & 0xF00F == 0x2006 and fw_w(LS_HANDLER - 2) & 0xF00F != 0x2006, hex(fw_w(LS_HANDLER))
     for a_ in U_STUBS:
         for i, w_ in enumerate((0x000B, 0x0009)): e.wr(a_ + 2 * i, w_, 2)
-    calls = []; ustep = e.step
+    for i, w_ in enumerate((0x000B, 0x0009)): e.wr(OS_ENABLE_DOIT + 2 * i, w_, 2)     # v21: stub, sets +0x9C like the OS
+    calls = []; ustep = e.step; doits = []
     def step_usb():
         if e.pc in U_STUBS: calls.append((U_STUBS[e.pc], e.r[4]))
+        if e.pc == OS_ENABLE_DOIT: doits.append((e.r[4], e.r[5])); h.ram_w32(IN_DOIT, 1)
         ustep()
     e.step = step_usb
     vbus = [0]; e.mmio_r[USB_REG1] = lambda a_: vbus[0]
     e.mmio_w[USB_CTRL] = lambda a_, v_: calls.append(('ctrl %d' % v_, a_))
     FAKEPAGE, OTHERPAGE = 0x88E31000, 0x88E31100
     h.ram_w32(FAKEPAGE + PAGE_HANDLER_OFF, LS_HANDLER); h.ram_w32(OTHERPAGE + PAGE_HANDLER_OFF, 0x884D6A98)
-    def ureq(op, bad_chk=False, extra=False):
+    def ureq(op, bad_chk=False, extra=False, raw=False):
         body = [0x7D, USB_OP, 92, op]; x = 0
         for c in body[1:]: x ^= c
         msg = [0xF0] + body + [(x ^ (1 if bad_chk else 0)) & 0x7F] + ([5] if extra else []) + [0xF7]
         del calls[:]; r = ask(msg, USB_OP + 1, nf=12); x = 0
         for c in r[1:-1]: x ^= c
         assert r[2] == 92 and r[-1] == x & 0x7F and len(r) == 7, r
-        return r[3], r[4], r[5]
+        return r[3], (r[4] if raw else r[4] & 7), r[5]          # v21: bit 3 (DO IT armed) only with raw
     def uset(page, mode=0, on=0, was=0):
         h.ram_w32(EVQ + 0x68, page); h.ram_w8(LS_MODE, mode); h.ram_w32(LS_USBON, on); h.ram_w32(LS_WASUSB, was)
     names = lambda: [c[0] for c in calls]
@@ -2196,11 +2352,118 @@ if __name__ == '__main__':
     print("  ok v17 USB control register: 1 before USB start, 2 before USB stop (like JJOS), written once each")
     print("  ok v16 USB_OP EXIT with the cable still in: USB stop (soft disconnect), card remount, file list, Type = Load")
     assert ureq(UOP_EXIT) == (ST_STATE, 6, 0) and not calls                           # already off
-    uset(FAKEPAGE, mode=LS_MODE_USB, on=1, was=1)
+    uset(FAKEPAGE, mode=LS_MODE_USB, on=1, was=1); h.ram_w32(UK_OFF, 0)               # (v21b would write ctrl 1 here)
     for name, want, kw in (("chk", ST_BAD, dict(bad_chk=True)), ("length", ST_BAD, dict(extra=True))):
         st_ = ureq(UOP_EXIT, **kw); assert st_[0] == want and not calls and h.ram_r32(LS_USBON) == 1, (name, st_)
     st_ = ureq(9); assert st_[0] == ST_BAD and not calls and e.rd(LS_MODE, 1) == LS_MODE_USB
     print("  ok v16 refused without calling the OS: other page / no page 8, already on / off 9, bad request 3 (chk, length, op)")
+    # ---- v21 (duncehat) tests: DO IT on the MPC itself ends USB mode (stamp INPUT_OBJ+0xB0, waits for an empty queue)
+    def ufire(n): del calls[:]; fire_t(n)
+    def qset(pending): h.ram_w32(EVQ + 4, pending); h.ram_w32(EVQ + 8, 0)         # wr, rd (OS ring: empty = equal)
+    for sl_ in (UK_ARM, UK_TS, UK_T0, UK_N, UK_OFF): h.ram_w32(sl_, 0)
+    uset(FAKEPAGE, mode=LS_MODE_USB, on=1, was=1); vbus[0] = 8; qset(0)
+    h.ram_w32(IN_DOIT, 0); h.ram_w32(IN_STAMP, 1000); del doits[:]
+    ufire(3)
+    assert doits == [(0x88483FDC, 1)] and h.ram_r32(UK_ARM) == 1 and h.ram_r32(UK_TS) == 1000, (doits, h.ram_r32(UK_ARM))
+    ufire(80); assert not calls and h.ram_r32(LS_USBON) == 1 and len(doits) == 1, (calls, doits)
+    assert ureq(UOP_STATUS, raw=True)[1] & 8, "STATUS flag bit 3 = DO IT armed"
+    h.ram_w32(IN_DOIT, 0); ufire(1); assert len(doits) == 2 and not calls                 # OS turned DO IT off: on again
+    print("  ok v21 USB mode on the LOAD page: DO IT switched on once (12 LEVELS blinks), STATUS bit 3; no press = nothing")
+    h.ram_w32(IN_STAMP, 1777); qset(1)                                                    # press; its DO IT still queued
+    ufire(80); assert not calls and h.ram_r32(LS_USBON) == 1 and h.ram_r32(UK_T0), calls
+    print("  ok v21 press seen but the DO IT event still in the OS queue: waits (a late DO IT on Load would load a file)")
+    qset(0); ufire(2)
+    n_ = names(); assert h.ram_r32(LS_USBON) == 0 and e.rd(LS_MODE, 1) == 0 and h.ram_r32(UK_N) == 1, (n_, h.ram_r32(LS_USBON))
+    assert n_[0] == 'ctrl 2' and n_.count('ctrl 2') == 1 and 'ctrl 1' not in n_ and n_.index('usb stop') < n_.index('card remount'), n_
+    assert ('file list', 1) in calls and n_[-1] == 'redraw' and h.ram_r32(UK_ARM) == 0 and h.ram_r32(UK_T0) == 0, n_
+    ufire(40); assert not calls and h.ram_r32(UK_OFF) == 1                                # once only; ctrl left off
+    print("  ok v21 queue empty -> USB leave exactly like USB_OP EXIT (ctrl 2, USB stop, remount, file list, Type = Load)")
+    uset(FAKEPAGE, mode=LS_MODE_USB, on=1, was=1); ufire(2); assert h.ram_r32(UK_ARM) == 1   # the OS's own Type -> USB
+    assert names() == ['ctrl 1'] and h.ram_r32(UK_OFF) == 0, names()
+    ufire(20); assert not calls
+    print("  ok v21b USB mode switched on by the OS itself after our exit: ctrl 1 written once (the PC can mount again)")
+    h.ram_w32(IN_STAMP, 2500); ufire(1); t0_ = h.ram_r32(UK_T0); assert t0_
+    k_ = 0
+    while h.ram_r32(LS_USBON) == 1 and k_ < 200: ufire(1); k_ += 1
+    waited = (h.ram_r32(FRAMES) - t0_) & 0xFFFFFFFF
+    assert UK_DELAY <= waited < UK_DELAY + 3 * FPF, waited
+    print("  ok v21 empty queue: leaves %.0f ms after the press (>= %d ms)" % (waited / 44.1, UK_DELAY / 44.1))
+    for name, kw in (("other page", dict(page=OTHERPAGE, mode=LS_MODE_USB, on=1)), ("USB off", dict(page=FAKEPAGE, mode=0)),
+                     ("Type Save, flag on", dict(page=FAKEPAGE, mode=1, on=1)), ("no page", dict(page=0))):
+        uset(**kw); del doits[:]; h.ram_w32(IN_STAMP, 4000 + len(name)); ufire(60)
+        assert not doits and not calls and h.ram_r32(UK_ARM) == 0, (name, doits, calls)
+    print("  ok v21 not in USB mode on the LOAD page: DO IT left alone, nothing called")
+    uset(OTHERPAGE); qset(0); vbus[0] = 0; ufire(2)
+    # ---- v20 (duncehat) tests: PARAM_OP get / set through the REAL OS parameter manager (EFFECT mode, unit settings) ----
+    FX_CUR, FX_REC, FX_LEN = 0x881D3B9E, 0x881D3BBC, 268                # current set (u16), records 268 B (fx-findings)
+    FX_EQ_GAIN, FX_SETLOAD, FX_CONNECT, FX_MCOMP, FX_REV_LVL = 0x884A83B6, 0x884A7E4E, 0x884AA30E, 0x884A9A3A, 0x884A947E
+    def preq(op, pid, val=0, bad_chk=False, extra=False):
+        v_ = val & 0x1FFFFF
+        body = [0x7D, PARAM_OP, 93, op, pid & 0x7F, (pid >> 7) & 0x7F, (pid >> 14) & 0x7F, v_ & 0x7F, (v_ >> 7) & 0x7F, (v_ >> 14) & 0x7F]
+        x = 0
+        for c in body[1:]: x ^= c
+        msg = [0xF0] + body + [(x ^ (1 if bad_chk else 0)) & 0x7F] + ([5] if extra else []) + [0xF7]
+        r = ask(msg, PARAM_OP + 1, nf=12); x = 0
+        for c in r[1:-1]: x ^= c
+        assert r[2] == 93 and r[-1] == x & 0x7F and len(r) == 8, r
+        v_ = r[4] | r[5] << 7 | r[6] << 14
+        return r[3], (v_ - 0x200000 if v_ & 0x100000 else v_)
+    rec = lambda n: FX_REC + n * FX_LEN
+    def rw16(a_): v_ = e.rd(a_, 2); return v_ - 0x10000 if v_ & 0x8000 else v_
+    def fx_bytes(): buf_, o_ = e._region(FX_REC); return bytes(buf_[o_:o_ + 21 * FX_LEN])
+    pseen = set(); pstep0 = e.step
+    PWATCH = {OS_PARAM, OS_REDRAW, FX_EQ_GAIN, FX_SETLOAD, FX_CONNECT, FX_MCOMP, FX_REV_LVL}
+    OS_WAIT_FRAMES = 0x884F3BDC                    # OS busy-wait for r4 audio frames (cmp/hs r4,r5 on FRAMES): a type
+    pwait = [0]                                    # change waits for the audio ISR; here the test plays the ISR
+    def pstep():
+        if e.pc in PWATCH: pseen.add(e.pc)
+        if e.pc == OS_WAIT_FRAMES:
+            h.ram_w32(FRAMES, (h.ram_r32(FRAMES) + 1) & 0xFFFFFFFF); pwait[0] = max(pwait[0], e.r[4])
+        pstep0()
+    e.step = pstep
+    for n in range(21):
+        for i in range(0, FX_LEN, 2): h.ram_w16(rec(n) + i, 0)
+    h.ram_w16(FX_CUR, 1); srun[1] = 0
+    assert preq(POP_GET, 0x80001) == (0, 1) and OS_PARAM in pseen and OS_REDRAW not in pseen, pseen
+    before = fx_bytes(); pseen.clear()
+    assert preq(POP_SET, 0x80008, 5) == (0, 5) and rw16(rec(1) + 26 + 44) == 5          # FX1 EQ Hi gain
+    assert FX_EQ_GAIN in pseen and OS_REDRAW in pseen, [hex(x) for x in pseen]
+    assert preq(POP_SET, 0x80008, 40) == (0, 12) and rw16(rec(1) + 26 + 44) == 12        # the OS clamps (+-12 dB)
+    assert preq(POP_SET, 0x80008, -40) == (0, -12) and rw16(rec(1) + 26 + 44) == -12
+    pseen.clear()
+    assert preq(POP_SET, 0x80060, -30) == (0, -30) and rw16(rec(1) + 242) == -30 and FX_MCOMP in pseen   # Master threshold
+    assert preq(POP_SET, 0x8001A, 7) == (0, 7) and rw16(rec(1) + 122 + 34) == 7          # FX2 EQ Lo gain (slot 1)
+    pseen.clear()
+    assert preq(POP_SET, 0x80052, 77) == (0, 77) and rw16(rec(1) + 26 + 92) == 77 and FX_REV_LVL in pseen   # FX1 reverb level
+    pseen.clear()
+    assert preq(POP_SET, 0x80002, 7) == (0, 7) and rw16(rec(1) + 18) == 7 and FX_CONNECT in pseen   # FX1 type -> Reverb
+    assert preq(POP_SET, 0x80002, 99) == (0, 0) and rw16(rec(1) + 18) == 0              # type out of range = OFF (no clamp: the app clamps)
+    assert preq(POP_SET, 0x80002, 7) == (0, 7)
+    assert preq(POP_SET, 0x80004, 10) == (0, 10) and rw16(rec(1) + 20) == 10              # FX2 type -> Delay
+    assert preq(POP_SET, 0x80003, 1) == (0, 1) and rw16(rec(1) + 22) == 1                 # FX1>FX2
+    after = fx_bytes()
+    diff = sorted({(i // 2) * 2 for i in range(len(before)) if before[i] != after[i]})
+    want = {FX_LEN + o for o in (18, 20, 22, 26 + 44, 26 + 92, 122 + 34, 242)}
+    assert set(diff) <= want, [hex(x - FX_LEN) for x in diff if x not in want]           # only set 1, only those fields
+    pseen.clear()
+    assert preq(POP_SET, 0x80001, 2) == (0, 2) and e.rd(FX_CUR, 2) == 2 and FX_SETLOAD in pseen   # effect set 2
+    assert preq(POP_GET, 0x80008) == (0, 0) and preq(POP_GET, 0x80002) == (0, 0)          # reads set 2 now
+    assert preq(POP_SET, 0x80001, 30) == (0, 20)                                         # 1..20
+    assert preq(POP_SET, 0x80001, 1) == (0, 1) and preq(POP_GET, 0x80008) == (0, -12)     # back: set 1 kept its values
+    st_, v_ = preq(POP_GET, 0x10017); assert st_ == 0 and 0 <= v_ <= 7, (st_, v_)          # unit: metronome rate
+    assert srun[1] <= 463, srun[1]
+    print("  ok v20 PARAM_OP: get / set via the OS parameter manager: FX1 / FX2 EQ, master comp, reverb, types, FX1>FX2,")
+    print("     effect set (record 0x881D3BBC + set x 268); OS clamps, negatives, DSP update + redraw called, nothing else in")
+    print("     the records changed; unit settings readable too; longest blocked stretch %d instr." % srun[1])
+    print("     (a type change waits up to %d audio frames = %.1f ms for the DSP, in the main loop like the EFFECT page)" % (pwait[0], pwait[0] / 44.1))
+    for name, args, kw in (("chk", (POP_GET, 0x80001), dict(bad_chk=True)), ("length", (POP_GET, 0x80001), dict(extra=True)),
+                           ("op 9", (9, 0x80001), {}), ("group 4 (pads: POKE)", (POP_SET, 0x40025, 1), {}),
+                           ("group 0", (POP_GET, 0x00005), {}), ("id 0", (POP_SET, 0x80000, 1), {})):
+        before = fx_bytes(); pseen.clear()
+        st_, v_ = preq(*args, **kw)
+        assert (st_, v_) == (ST_BAD, 0) and fx_bytes() == before and OS_PARAM not in pseen, (name, st_, v_)
+    print("  ok v20 refused without calling the OS: bad request 3 (chk, length, op, group 4 / 0, id 0)")
+    e.step = pstep0
     del e.mmio_r[USB_REG1]; del e.mmio_w[USB_CTRL]
     e.step = ustep
     e.step = step_sr

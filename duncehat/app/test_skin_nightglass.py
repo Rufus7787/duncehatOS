@@ -67,7 +67,7 @@ page, hist, L = win.seqpage, win.project.history, win.link
 split, dock = win.nightglass_split, win.nightglass_dock
 assert win.skin_id == "nightglass"
 assert theme.C["accent"] == NG.CYAN and theme.C["bg"] == NG.NAVY_BG
-assert win.stack.count() == 5, win.stack.count()
+assert win.stack.count() == 6, win.stack.count()          # 6 normal tabs (EFFECTS, 28 Dec)
 assert isinstance(win.stack.widget(1), QSplitter) and win.stack.widget(1) is split
 assert split.widget(0) is page and split.widget(1) is dock and page.isVisible()
 assert win.stack.currentIndex() == 1 and win.switch.btns[1].isChecked(), "should open in SEQ + TRACK"

@@ -139,7 +139,7 @@ class LiveUndo(QObject):
         if self._job:
             return "Busy with another undo / redo: try again in a moment"
         if not L.allow_writes:
-            return f"LIVE EDIT is off: switch it on (top right) to {word.lower()} on the MPC"
+            return f"LIVE EDIT is off: switch it on (top bar) to {word.lower()} on the MPC"
         if L.recording:
             return "The MPC is recording: no changes now"
         want = entry.get("seq")

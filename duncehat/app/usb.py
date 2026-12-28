@@ -14,6 +14,8 @@ How it talks to the MPC (protocol.py / link.py):
     link.usb_op(P.UOP_STATUS / UOP_ENTER / UOP_EXIT, "usb:<step>")  ->  link.usb_reply(tag, reply)
     reply["flags"]: P.USB_F_ON (USB mode on), P.USB_F_CABLE (cable bit), P.USB_F_LOADPAGE (MPC is on LOAD)
 No background polling: every SysEx we send while the MPC records ends up in the take, so we only ask when you click.
+The MPC can also take the card back by itself (v21: DO IT = blinking 12 LEVELS on the USB page, or a cable pull).
+The app sees that on the Windows side only (WATCH_MS: does the drive letter still exist?), no MIDI.
 
 The steps run one after another from Qt timers (never a blocking wait, so the window keeps drawing):
     to PC:  STATUS -> (not on LOAD: MODE + PAD 2, wait, STATUS again) -> ENTER -> wait for the drive letter
@@ -101,6 +103,7 @@ class UsbController(QObject):
     DRIVE_WAIT = 20.0                 # s: Windows can take a while to mount the card
     LOCK_WAIT = 6.0                   # s: keep trying the lock (Explorer / indexer let go after a moment)
     POLL_MS = 400
+    WATCH_MS = 1000                   # card on the PC: check that its drive letter is still there (Windows only)
 
     def __init__(self, link, parent=None):
         super().__init__(parent)
@@ -117,6 +120,8 @@ class UsbController(QObject):
         link.usb_reply.connect(self._reply)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._poll)
+        self.watch = QTimer(self)
+        self.watch.timeout.connect(self._watch)
 
     # ---- what the button shows
     def label(self):
@@ -129,7 +134,9 @@ class UsbController(QObject):
     def tip(self):
         return ("Card → PC: the MPC goes to LOAD → Type: USB and its card shows up as a drive in Windows.\n"
                 "Card → MPC: the app releases that drive in Windows first, then the MPC takes the card back.\n"
-                "The USB cable stays in. Needs MIDI Screen v16 on the MPC.")
+                "On the MPC itself: DO IT (the blinking 12 LEVELS) on the USB page does the same (MIDI Screen v21);\n"
+                "eject the drive in Windows first, as before a cable pull.\n"
+                "The USB cable stays in. Needs MIDI Screen v17 on the MPC.")
 
     # ---- drive helpers (demo fakes them)
     def _drive(self):
@@ -247,6 +254,7 @@ class UsbController(QObject):
             if drive:
                 self.drive = drive
                 self._done(f"USB: the MPC's card is drive {drive[:2]} on this PC")
+                self.watch.start(self.WATCH_MS)
             elif self._t > self.DRIVE_WAIT:
                 self._done("USB: the MPC is in USB mode, but no drive showed up in Windows (cable in?)", ok=False)
         elif self._step == "lock":
@@ -258,6 +266,24 @@ class UsbController(QObject):
                 self._done(f"USB: Windows wouldn't let go of {self.drive[:2]}: close any Explorer window showing "
                            f"{self.drive[:2]} (or a file open on it, error {self._err}), then click Card → MPC. "
                            f"The MPC keeps the USB mode, nothing changed.", ok=False)
+
+
+    def _watch(self):
+        """Card on the PC: when its drive letter goes away without our Card → MPC, the MPC took the card back
+        (DO IT on the MPC, v21) or the cable came out. Either way the next click must be Card → PC."""
+        if self.busy:
+            return                                     # our own Card → MPC is running: it sets self.on itself
+        if not self.on or not self.drive:
+            self.watch.stop()
+            return
+        gone = (not self.fake_drive) if self.link.demo else not os.path.exists(self.drive)
+        if gone:
+            self.watch.stop()
+            letter, self.drive, self.on = self.drive[:2], None, False
+            text = f"USB: {letter} is gone: the MPC has the card again (DO IT on the MPC, or the cable came out)"
+            self.say.emit(text)
+            self.logged.emit(text)
+            self.changed.emit()
 
 
 class UsbButton(QPushButton):

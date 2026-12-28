@@ -51,6 +51,7 @@ USB_OP, USB_OP_R = 0x24, 0x25
 UOP_ENTER, UOP_EXIT, UOP_STATUS = 1, 2, 3
 USB_NOT_LOAD_PAGE, USB_ALREADY = 8, 9            # extra statuses (0 ok, 3 bad)
 USB_F_ON, USB_F_CABLE, USB_F_LOADPAGE = 1, 2, 4  # reply flags
+USB_F_DOIT = 8                  # v21: the MPC's DO IT is armed to end USB mode (12 LEVELS blinks)
 USB_STATUS = {0: "ok", 3: "the MPC refused the request", USB_NOT_LOAD_PAGE: "the MPC is not on the LOAD page",
               USB_ALREADY: "the MPC is already in / out of USB mode"}
 USBOPS_VERSION = 17              # MIDI Screen version with a working USB_OP (v16: 2nd connect needed a replug)
@@ -69,6 +70,30 @@ FAST_VERSION = 18                # MIDI Screen version that knows PEEK7 + HASH
 SEQ_DUMP, SEQ_DUMP_R = 0x2C, 0x2D
 DUMP_FIRST, DUMP_RAW, DUMP_COUNT_MAX = 1, 62, 16383
 DUMP_VERSION = 19                # MIDI Screen version that knows SEQ_DUMP
+# MIDI Screen v20: PARAM_OP = get / set one OS parameter with the OS's own parameter manager 0x884E5CD0 (the call the
+#   MPC's pages make when the DATA wheel turns a field): group 8 = EFFECT mode (stores AND updates the DSP, which a POKE
+#   of the effect-set record never does), group 1 = unit settings. The OS clamps values; an FX TYPE out of range turns
+#   the slot OFF, so clamp types here first. Firmware: claude/fx-findings-2026-12-28.md, sdk/addons/wav_midiscreen.py.
+#   request 7D 26 id op p3x7 v3x7 chk, reply 7D 27 id status v3x7 chk (21-bit two's complement, status 0 ok, 3 bad
+#   request, 10 the OS did not take the id). After a SET the MPC redraws its page and the reply = the value read back.
+PARAM_OP, PARAM_OP_R = 0x26, 0x27
+POP_GET, POP_SET = 1, 2
+PARAM_NOT_TAKEN = 10
+PARAM_STATUS = {0: "ok", 3: "the MPC refused the request", PARAM_NOT_TAKEN: "the MPC doesn't know that setting"}
+PARAMOPS_VERSION = 20            # MIDI Screen version that knows PARAM_OP
+
+
+def enc21(v):
+    """signed value / id -> 3 x 7 bits (low first)"""
+    v &= 0x1FFFFF
+    return [v & 0x7F, (v >> 7) & 0x7F, (v >> 14) & 0x7F]
+
+
+def dec21(b):
+    v = b[0] | b[1] << 7 | b[2] << 14
+    return v - 0x200000 if v & 0x100000 else v
+
+
 LS_MODES = ["Load", "Save", "Delete", "USB", "Format"]     # LOAD page function, byte 0x881C3F5C
 SOLO_SWITCH = 0x881D3B78         # u16: 1 = solo is on (only bit-6 tracks play, mutes ignored). The OS sets it when
                                  # TRACK MUTE opens in SOLO mode and clears it when the page is left.
@@ -336,6 +361,10 @@ def decode(data):
         if chk(data, 1, n - 1) != data[n - 1]:
             return {"type": "bad"}
         return {"type": "reply", "cmd": cmd, "id": data[2], "status": data[3], "bits": data[4], "switch": data[5]}
+    if cmd == PARAM_OP_R and n >= 8:
+        if chk(data, 1, n - 1) != data[n - 1]:
+            return {"type": "bad"}
+        return {"type": "reply", "cmd": cmd, "id": data[2], "status": data[3], "value": dec21(data[4:7])}
     if cmd == USB_OP_R and n >= 7:
         if chk(data, 1, n - 1) != data[n - 1]:
             return {"type": "bad"}
@@ -477,6 +506,12 @@ def encode_track_op(rid, op, track, val):
     return body + [chk(body, 1, len(body))]
 
 
+def encode_param_op(rid, op, pid, value=0):
+    """PARAM_OP 0x26 (MIDI Screen v20): POP_GET / POP_SET of OS parameter pid (group << 16 | id)."""
+    body = [OPEN500, PARAM_OP, rid & 0x7F, op & 0x7F] + enc21(pid) + enc21(value)
+    return body + [chk(body, 1, len(body))]
+
+
 def encode_usb_op(rid, op):
     """USB_OP 0x24 (MIDI Screen v16): UOP_ENTER / UOP_EXIT / UOP_STATUS."""
     body = [OPEN500, USB_OP, rid & 0x7F, op & 0x7F]
@@ -486,7 +521,7 @@ def encode_usb_op(rid, op):
 def reply_for(cmd):
     return {PING: PONG, PEEK: PEEK_R, POKE: POKE_R, EVENT: EVENT_R, CAPS: CAPS_R, ACTION: ACTION_R,
             NOTE_ADD: NOTE_ADD_R, NOTE_DEL: NOTE_DEL_R, NOTE_MOVE: NOTE_MOVE_R, SEQ_OP: SEQ_OP_R,
-            TRACK_OP: TRACK_OP_R, USB_OP: USB_OP_R, PEEK7: PEEK7_R, HASH: HASH_R, SEQ_DUMP: SEQ_DUMP_R}[cmd]
+            TRACK_OP: TRACK_OP_R, USB_OP: USB_OP_R, PARAM_OP: PARAM_OP_R, PEEK7: PEEK7_R, HASH: HASH_R, SEQ_DUMP: SEQ_DUMP_R}[cmd]
 
 
 # ------------------------------------------------------------------ MPC500 default pad notes
@@ -517,6 +552,14 @@ if __name__ == "__main__":
     assert encode_usb_op(92, UOP_EXIT) == [0x7D, 0x24, 92, 2, 0x24 ^ 92 ^ 2]
     r = decode([0x7D, 0x25, 92, 0, 6, 0, 0x25 ^ 92 ^ 0 ^ 6 ^ 0])
     assert (r["status"], r["flags"], r["mode"], r["id"]) == (0, 6, 0, 92), r
+    # PARAM_OP: same bytes as the emulator test (id 93, set master threshold 0x80060 = -30)
+    b = encode_param_op(93, POP_SET, 0x80060, -30)
+    assert b[:10] == [0x7D, 0x26, 93, 2, 0x60, 0x00, 0x20, (-30) & 0x7F, 0x7F, 0x7F], b
+    x = 0
+    for c in b[1:10]: x ^= c
+    assert b[10] == x & 0x7F
+    r = decode([0x7D, 0x27, 93, 0] + enc21(-30) + [chk([0x7D, 0x27, 93, 0] + enc21(-30), 1, 7)])
+    assert (r["status"], r["value"], r["id"]) == (0, -30, 93), r
     # PEEK7 / HASH: same layout as the emulator test (pk7_req / hash_req in sdk/addons/wav_midiscreen.py)
     body = encode_peek7(50, 0x88E32000, 63)
     assert body[:3] == [0x7D, 0x28, 50] and body[8] == 63 and body[-1] == chk(body, 1, 9) and len(body) == 10

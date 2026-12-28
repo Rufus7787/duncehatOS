@@ -69,7 +69,7 @@ L = LK.Link(demo=True)
 L.start()
 wait(lambda: made and L.version, 5, "link up")
 mpc = made[0]
-check(L.version == P.DUMP_VERSION and L.fast_reads() and L.dumps() and L.peek_max == 63,
+check(L.version >= P.DUMP_VERSION and L.fast_reads() and L.dumps() and L.peek_max == 63,
       f"virtual MPC answers v{L.version}, peek_max 63, SEQ_DUMP")
 
 

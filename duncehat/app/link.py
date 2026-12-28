@@ -252,6 +252,8 @@ class LinkWorker(QThread):
             body = P.encode_track_op(r.rid, *r.args)
         elif r.kind == "usb_op":
             body = P.encode_usb_op(r.rid, *r.args)
+        elif r.kind == "param_op":
+            body = P.encode_param_op(r.rid, *r.args)
         else:
             return
         r.sent_at = time.perf_counter()
@@ -315,6 +317,8 @@ class Link(QObject):
     peek_reply = Signal(str, dict)       # replies to PEEK/POKE tagged "seq…" (seqread.py, seqtrack.py)
     usb_reply = Signal(str, dict)        # replies to USB_OP tagged "usb:…" (usb.py), timeouts included
     dbg_reply = Signal(str, dict)        # replies tagged "dbg:…" (debugserver.py read-only peek)
+    unit_reply = Signal(str, dict)       # replies tagged "unit:…" (unitsettings.py: the MPC's own global settings)
+    fx_reply = Signal(str, dict)         # replies tagged "fx:…" (fx.py: EFFECT mode, PARAM_OP + record reads)
     wipe_risk = Signal(str)              # the MPC screen says DO IT would wipe sample memory: why ("" = safe again)
     link_lost = Signal(bool)             # True: the MPC stopped answering (LED reads time out); False: back
 
@@ -748,6 +752,16 @@ class Link(QObject):
     def usb_op(self, op, tag):
         self._req("usb_op", (op,), tag, tries=2 if op == P.UOP_STATUS else 1, timeout=3.0)
 
+    # MIDI Screen v20: get / set one OS parameter (fx.py). A SET of the same value again changes nothing, but a type
+    # change rewires the DSP: never resend a SET blindly (tries=1); a GET may resend.
+    def param_op(self, op, pid, value, tag):
+        self._req("param_op", (op, pid, value), tag, tries=2 if op == P.POP_GET else 1, timeout=1.0)
+
+    @property
+    def param_ops(self):
+        """True when MIDI Screen on the MPC knows PARAM_OP (v20)."""
+        return (self.version or 0) >= P.PARAMOPS_VERSION
+
     @property
     def usb_ops(self):
         """True when MIDI Screen on the MPC knows USB_OP (v16)."""
@@ -844,6 +858,12 @@ class Link(QObject):
     def _on_reply(self, tag, d):
         if tag.startswith("dbg:"):
             self.dbg_reply.emit(tag, d)
+            return
+        if tag.startswith("unit:"):
+            self.unit_reply.emit(tag, d)
+            return
+        if tag.startswith("fx:"):
+            self.fx_reply.emit(tag, d)
             return
         if tag.startswith("usb:"):
             self.usb_reply.emit(tag, d)

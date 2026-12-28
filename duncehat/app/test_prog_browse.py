@@ -110,9 +110,12 @@ assert items[0] == "+  New from WAV…" and items[1].startswith("● 00  Demo_Ki
     and items[2].startswith(f"    {idx:02d}  Other_Kit"), items
 assert page.prog_list.currentItem().data(Qt.UserRole) == 0
 assert "the one the MPC's pads play" in pads.context.text(), pads.context.text()
-assert page.live_btn.isVisible() and not L.allow_writes and page.live_btn.text() == "LIVE EDIT  OFF"
-page.live_btn.click()
-assert L.allow_writes and page.live_btn.isChecked() and page.live_btn.text() == "LIVE EDIT  ON"
+# LIVE EDIT = the master button in the top bar (28 Dec); the page's own button is hidden but follows it
+assert win.live_btn.isVisible() and not page.live_btn.isVisible() and not L.allow_writes \
+    and win.live_btn.text() == "○  LIVE EDIT: OFF"
+win.live_btn.click()
+assert L.allow_writes and win.live_btn.isChecked() and win.live_btn.text() == "●  LIVE EDIT: ON"
+assert page.live_btn.isChecked() and page.live_btn.text() == "LIVE EDIT  ON"
 assert all(w.isEnabled() for w in pads.ctrl.values())
 print(f"ok  1. list {items}; MPC's program shown first; LIVE EDIT button = the app's switch (on)")
 

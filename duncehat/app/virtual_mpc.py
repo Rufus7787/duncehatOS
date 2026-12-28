@@ -19,6 +19,13 @@ FILES = ["AUTOLOAD.ALL", "DJ-Hip_Set.PGM", "DRUMS2.PGM", "ARUMS2.PGM", "NJEMTOPJ
          "Top_Set.PGM", "emptyprogram.PGM", "KICK_01.WAV", "SNARE_02.WAV", "HAT_CL.WAV"]
 PADS = ["KICK_01", "SNARE_02", "HAT_CL", "HAT_OP", "CLAP_X", "RIM_09", "TOM_LO", "TOM_HI", "PERC_3", "VOX_HEY",
         "BASS_C1", "STAB_F"] + [""] * 36
+UNIT_G = 0x88483F88                     # the OS's global settings object (unitsettings.py)
+UNIT_PADS = 0x88484020                  # pad sensitivity x 12, then curve x 12
+UNIT_DEFAULTS = {UNIT_G + 0x16: 0xC0,   # pad to sampler ON, soft thru ON (bits 7-8 of the u16)
+                 UNIT_G + 0x17: 0x00,   # receive channel ALL, sync OFF
+                 UNIT_G + 0x19: 0x42,   # count in REC ONLY, in record ON, rate 1/4, sound MPC TICK
+                 UNIT_G + 0x1C: 0x00, UNIT_G + 0x1D: 0x19,   # step edit: Manual, As play, TC% 50
+                 UNIT_G + 0x1E: 0x8A, UNIT_G + 0x1F: 0x02}   # low battery warning 6.50 V
 SMP_MGR, SMP_FIRST = 0x8848ED30, 0x88600000          # sample manager; where the fake sample list starts
 OTHER = ["Grid Seq", "Chop Shop", "Pad Mute", "Scale Pads", "Seq Tools", "Master FX"]
 
@@ -142,7 +149,7 @@ class VirtualMPC:
         self.bank = 0
         self.page = "MAIN"
         self.mem = {}                    # bytes written with POKE
-        self.tc_word = (2 << 13) | (50 << 6)     # Timing Correct 1/16, swing 50% (P.TC_WORD)
+        self.tc_word = (2 << 13) | (50 << 6) | (2 << 3)   # Timing Correct 1/16, swing 50% (P.TC_WORD), tap average 2
         self.menu_keys_off = False
         self.field = 1               # MAIN: 0 = bar, 1 = tempo, 2 = sequence
         self.list_pos = 0
@@ -171,12 +178,25 @@ class VirtualMPC:
         self.seq_dummy = False           # True = the MPC is on an unused number (pointer on the OS's empty template)
         self.usb_on = False                      # USB_OP (v16): LOAD page Type = USB
         self.ls_mode = 0                         # LOAD page function 0 Load .. 3 USB
-        self.ms_version = P.DUMP_VERSION         # MIDI Screen version it answers to PING (tests set 14 for the old path)
+        self.ms_version = P.PARAMOPS_VERSION     # MIDI Screen version it answers to PING (tests set 14 for the old path)
         self.reply_bytes = 0                     # bytes of PEEK / PEEK7 / HASH / SEQ_DUMP replies (as on the cable)
         self.hashes = 0                          # HASH requests answered (tests: the cache checks instead of reading)
         self.peek_bytes = 0                      # bytes sent back by PEEK / PEEK7 (tests: how much was read)
         self.solo_switch = 0             # P.SOLO_SWITCH: the OS sets it when TRACK MUTE opens in SOLO mode, clears it
         self.redraws = 0                 # TRACK_OP page redraws (tests)
+        # EFFECT mode (fx.py): the current effect set + 21 records of 268 bytes (record 0 unused, like sets 1..20)
+        import fx
+        self.fx_set = 1
+        self.fx_recs = [bytearray(fx.REC_LEN) for _ in range(fx.SETS + 1)]
+        for rec in self.fx_recs:                 # every value inside its range (the OS's defaults are not known)
+            for q in fx.ALL:
+                if q.off is not None and not q.lo <= q.from_record(rec) <= q.hi:
+                    rec[q.off:q.off + (1 if q.byte else 2)] = bytes(q.to_bytes(q.lo))
+        demo = self.fx_recs[1]                   # set 1: FX1 Reverb (time 40, level 60), master EQ off
+        for key, v in (("fx1.type", 7), ("fx1.rev.time", 40), ("fx1.rev.level", 60), ("fx1.rev.damp", 12)):
+            q = fx.BY_KEY[key]
+            demo[q.off:q.off + 2] = bytes(q.to_bytes(v))
+        self.fx_writes = []                      # (key, value) of every PARAM_OP SET (tests)
         self.tempo = 92.0                # lives in the sequence header (+0x20, x10), like on the real MPC
         self.play_t0 = None
         # program #0 in "RAM", laid out like the real one (progedit.py / tools/prog_probe.py)
@@ -303,6 +323,34 @@ class VirtualMPC:
             return 3, 0
         flags = (P.USB_F_ON if self.usb_on else 0) | P.USB_F_CABLE | (P.USB_F_LOADPAGE if load else 0)
         return st, flags
+
+    def param_op(self, body):
+        """MIDI Screen v20 PARAM_OP -> (status, value). Same checks as the add-on (prm_subs); group 8 behaves like the
+        OS's setters (fx.py): clamp, an FX type out of range = OFF, set 1..20, Delay pan's GET = stored + 50.
+        Group 1 (unit settings) answers 'not taken' here: unitsettings.py writes those with POKE."""
+        import fx
+        if len(body) != 11 or P.chk(body, 1, 10) != body[10]:
+            return 3, 0
+        op, pid, val = body[3], P.dec21(body[4:7]), P.dec21(body[7:10])
+        grp, i = pid >> 16, pid & 0xFFFF
+        if grp not in (1, 8) or i == 0 or op not in (P.POP_GET, P.POP_SET):
+            return 3, 0
+        q = next((x for x in fx.ALL if x.pid == i), None) if grp == 8 else None
+        if q is None:
+            return P.PARAM_NOT_TAKEN, 0
+        rec = self.fx_recs[self.fx_set]
+        if op == P.POP_SET:
+            if q is fx.SET:
+                self.fx_set = max(1, min(fx.SETS, val))
+            else:
+                if q in (fx.FX1_TYPE, fx.FX2_TYPE) and not q.lo <= val <= q.hi:
+                    val = 0                                     # the OS: type out of range = OFF
+                val = max(q.lo, min(q.hi, val))
+                rec[q.off:q.off + (1 if q.byte else 2)] = bytes(q.to_bytes(val))
+            self.fx_writes.append((q.key, val))
+            self.redraws += 1
+        rec = self.fx_recs[self.fx_set]
+        return 0, (self.fx_set if q is fx.SET else q.from_record(rec) + q.bias)
 
     def track_op(self, body):
         """MIDI Screen v15 TRACK_OP -> (status, bits). Same checks as the add-on (trk_subs) and the OS setters
@@ -495,6 +543,10 @@ class VirtualMPC:
                 st, flags = self.usb_op(body)
                 b = [P.OPEN500, P.USB_OP_R, rid, st, flags, self.ls_mode & 0x7F]
                 self.sysex(b + [P.chk(b, 1, len(b))])
+            elif cmd == P.PARAM_OP and self.ms_version >= P.PARAMOPS_VERSION:
+                st, v = self.param_op(body)
+                b = [P.OPEN500, P.PARAM_OP_R, rid, st] + P.enc21(v)
+                self.sysex(b + [P.chk(b, 1, len(b))])
             elif cmd == P.TRACK_OP and self.ms_version >= P.TRACKOPS_VERSION:
                 st, bits = self.track_op(body)
                 b = [P.OPEN500, P.TRACK_OP_R, rid, st, bits, self.solo_switch & 0x7F]
@@ -640,6 +692,13 @@ class VirtualMPC:
             return list(self.seq_addr.to_bytes(4, "little"))[:n]
         if addr == P.SOLO_SWITCH:
             return [self.solo_switch & 0xFF, 0][:n]
+        import fx
+        if addr == fx.CUR_SET:
+            return [self.fx_set & 0xFF, self.fx_set >> 8][:n]
+        if fx.REC_BASE <= addr < fx.rec_addr(fx.SETS + 1):              # the effect-set records (fx.py)
+            whole = b"".join(self.fx_recs)
+            off = addr - fx.REC_BASE
+            return list(whole[off:off + n]) + [0] * max(0, off + n - len(whole))
         if addr == 0x8847CBD0:                               # play pointer: next event to play
             return list(self._play_ptr().to_bytes(4, "little"))[:n]
         if self.seq_addr <= addr < self.seq_addr + len(self.seq_blk):
@@ -670,6 +729,8 @@ class VirtualMPC:
             return b[:n]
         if addr == P.PROG_IDX:
             return [0, 0][:n]
+        if UNIT_G <= addr < UNIT_G + 0x20 or UNIT_PADS <= addr < UNIT_PADS + 24:   # the OS's global settings
+            return [self._unit_byte(addr + i) for i in range(n)]                    # (unitsettings.py)
         if P.TC_WORD <= addr < P.TC_WORD + 2:
             return ([self.tc_word & 0xFF, self.tc_word >> 8][addr - P.TC_WORD:] + [0] * n)[:n]
         if P.NEXT_SEQ <= addr < P.NEXT_SEQ + 2:
@@ -694,6 +755,16 @@ class VirtualMPC:
             off = addr - P.PROG_BASE
             return list(self.prog[off:off + n]) + [0] * max(0, off + n - len(self.prog))
         return [0] * n
+
+    def _unit_byte(self, a):
+        """The global settings object (unitsettings.py) as the real MPC has it after a factory reset (roughly):
+        bytes poked since land in self.mem; the TC word (with the tap average in bits 3-5) is the one SEQ + TRACK
+        uses."""
+        if P.TC_WORD <= a < P.TC_WORD + 2:
+            return self.tc_word >> 8 * (a - P.TC_WORD) & 0xFF
+        if a in self.mem:
+            return self.mem[a]
+        return UNIT_DEFAULTS.get(a, 7 if UNIT_PADS <= a < UNIT_PADS + 12 else 1 if a >= UNIT_PADS + 12 else 0)
 
     def publish_views(self):
         mix = [2, 0, self.bank] + [100 - (i * 7) % 40 for i in range(48)]

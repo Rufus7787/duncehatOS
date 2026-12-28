@@ -5,10 +5,14 @@ duncehat.py - duncehatOS: the MPC500 on your desktop.
     python duncehat.py            real MPC over the U2MIDI cable (Open500 + MIDISCR.WAV loaded on the MPC)
     python duncehat.py --demo     virtual MPC, no hardware needed
     python duncehat.py --led-debug  also print which MPC LEDs are lit (to map them to the panel)
-    python duncehat.py --live-writes   SEQ + TRACK may write into the MPC's memory (mute/unmute); off by default
+    python duncehat.py --live-writes   start with LIVE EDIT on (the app may write into the MPC's memory); off by default
     python duncehat.py --daw      also show DAW mode (the old ADVANCED grid; parked, see below)
     python duncehat.py --seq-debug   print what the SEQ + TRACK watch sees (pointer, header changes, mutes)
     python duncehat.py --debug-port 8765   remote control for tests / Claude (debugserver.py, 127.0.0.1 only)
+
+LIVE EDIT = the master button in the top bar, next to the tabs: one switch for the whole app, OFF at every start.
+Settings > Options… (Ctrl+,) = every setting in one window (settings.py + options.py), saved in
+Documents/duncehatOS/settings.json.
 
 Modes (Ctrl+1 … Ctrl+5, or the switch at the top):
   MPC MODE     the front panel, every control clickable; it drives the real MPC (press H for keyboard stickers)
@@ -20,7 +24,9 @@ Modes (Ctrl+1 … Ctrl+5, or the switch at the top):
                every tab undo / redo the app's changes on the MPC too: model.LiveAction)
   SAMPLE + PROG  open a WAV, chop it (hits / equal / beat grid), slices on pads, bounce a program + its samples
                to the MPC's card over USB (sampleedit.py, chop.py, wavio.py, pgmfile.py)
-  DAW          (--daw only, Ctrl+6) app-only patterns: grid editor, MIDI import/export, project files.
+  EFFECTS      the MPC's EFFECT mode live: effect set, FX1 / FX2 type + settings, master compressor + EQ
+               (fxpage.py, fx.py; changes need MIDI Screen v20). Pad sends are in the pad panel.
+  DAW          (--daw only, Ctrl+7) app-only patterns: grid editor, MIDI import/export, project files.
                Parked on 2026-12-12 so it doesn't get in the way; comes back later as "DAW mode"
                (build in the app, bounce to the MPC over USB).
 """
@@ -51,6 +57,11 @@ from synth import SynthPage
 from sampleedit import SamplePage
 from usb import UsbController, UsbButton
 import skins                                      # extra looks + workflows; Original = no change
+import settings as ST                             # every setting in one place (settings.json); options.py = the window
+from options import OptionsWindow
+import unitsettings                               # the MPC's own global settings (Options > MPC unit)
+import fx                                         # EFFECT mode: effect set, FX1, FX2, master (EFFECTS tab)
+from fxpage import FxPage
 
 APP = "duncehatOS"
 
@@ -232,9 +243,18 @@ class MainWindow(QMainWindow):
         self.resize(1600, 980)
         self.daw = daw
         self.project = Project()          # DAW patterns + the history log (the log is used in every mode)
-        self.link = Link(demo=demo, led_debug=led_debug)
-        self.link.allow_writes = live_writes
-        self.link.seq_debug = "--seq-debug" in sys.argv
+        self.link = Link(demo=demo, led_debug=led_debug or ST.store.get("debug.led"))
+        self.link.allow_writes = live_writes      # LIVE EDIT: always off at the start (unless --live-writes)
+        ST.watch("debug.seq", lambda on: setattr(self.link, "seq_debug", on or "--seq-debug" in sys.argv), self)
+        ST.watch("link.pad_route", lambda r: setattr(self.link, "pad_route", r), self)
+        ST.watch("link.channel", lambda c: setattr(self.link, "channel", c), self)
+        self.options = None                       # the Options window, built the first time it opens
+        self.unit = unitsettings.UnitLink(self.link)    # MIDI/SYNC, OTHER, metronome… read / written live
+        self.unit.message.connect(lambda t: self.say(t))
+        self.unit.logged.connect(lambda t: self.project.history.log(t, "info"))
+        self.fxl = fx.FxLink(self.link)                 # EFFECT mode, read live, written with MIDI Screen v20
+        self.fxl.message.connect(lambda t: self.say(t))
+        self.fxl.logged.connect(lambda t: self.project.history.log(t, "mpc"))
         self.extra_pages = {}             # pages a skin added: stack index -> focus / message / remote (skins/)
 
         # --- top bar
@@ -246,8 +266,17 @@ class MainWindow(QMainWindow):
         brand.setStyleSheet("font-size: 17px; font-weight: 900; font-style: italic; letter-spacing: 1px;")
         tl.addWidget(brand)
         tl.addSpacing(18)
-        self.switch = ModeSwitch(self.set_mode, ("MPC MODE", "SEQ + TRACK", "SYNTH", "HISTORY", "SAMPLE + PROG") + (("DAW",) if daw else ()))
+        self.switch = ModeSwitch(self.set_mode, ("MPC MODE", "SEQ + TRACK", "SYNTH", "HISTORY", "SAMPLE + PROG", "EFFECTS") + (("DAW",) if daw else ()))
         tl.addWidget(self.switch)
+        tl.addSpacing(12)
+        # LIVE EDIT: the master switch (not a tab): may the app change the MPC's memory? One switch for every
+        # page; the pages' own LIVE EDIT buttons are hidden below (they still exist: skins and tests use them)
+        self.live_btn = QPushButton()
+        self.live_btn.setCheckable(True)
+        self.live_btn.setFocusPolicy(Qt.NoFocus)      # Space / Enter on the page never flips it by accident
+        self.live_btn.setMinimumWidth(150)
+        self.live_btn.clicked.connect(self._live_clicked)
+        tl.addWidget(self.live_btn)
         tl.addSpacing(18)
         self.led = Led()
         tl.addWidget(self.led)
@@ -315,8 +344,16 @@ class MainWindow(QMainWindow):
         # --- SAMPLE + PROG page: chop a sample, slices on pads, bounce a program to the card (sampleedit.py)
         self.samplepage = SamplePage(self.link, self.usb)
         self.samplepage.set_live = self.seqpage._set_live      # one LIVE EDIT switch for the whole app
+        self.seqpage.live_changed.connect(lambda _on: (self._sync_live(), self.samplepage.live_switched()))
+        self.seqpage.writes.setVisible(False)                   # the master button in the top bar replaces them
+        self.samplepage.live_btn.setVisible(False)
+        self._sync_live()
         self.samplepage.seq_now = lambda: self.seqpage.live.seq   # LIVE: which tracks use a program
         self.stack.addWidget(self.samplepage)
+
+        # --- EFFECTS page: the MPC's EFFECT mode live (fxpage.py, fx.py)
+        self.fxpage = FxPage(self.link, self.fxl)
+        self.stack.addWidget(self.fxpage)
 
         # --- DAW page (parked: only with --daw)
         self.gridpage = None
@@ -407,7 +444,7 @@ class MainWindow(QMainWindow):
 
         keys = [("Ctrl+1", lambda: self.set_mode(0)), ("Ctrl+2", lambda: self.set_mode(1)),
                 ("Ctrl+3", lambda: self.set_mode(2)), ("Ctrl+4", lambda: self.set_mode(3)), ("Ctrl+5", lambda: self.set_mode(4)),
-                ("F11", self._fullscreen)]
+                ("Ctrl+6", lambda: self.set_mode(5)), ("F11", self._fullscreen)]
         # undo / redo in every tab. A focused text box keeps its own Ctrl+Z while you type in it: it asks for the key
         # first (Qt's ShortcutOverride); should one not, _undo / _redo pass the key on to it
         keys += [("Ctrl+Z", self._undo), ("Ctrl+Y", self._redo), ("Ctrl+Shift+Z", self._redo)]
@@ -416,7 +453,7 @@ class MainWindow(QMainWindow):
         self._spin_keys = _SpinUndoKeys(self)              # BPM / bars / swing box: Ctrl+Z = MPC undo once it's set
         QApplication.instance().installEventFilter(self._spin_keys)
         if daw:
-            keys += [("Ctrl+6", lambda: self.set_mode(5))]
+            keys += [("Ctrl+7", lambda: self.set_mode(6))]
             QShortcut(QKeySequence("Space"), self.gridpage, activated=self.gridpage.toggle_play,
                       context=Qt.WidgetWithChildrenShortcut)
         for seq, fn in keys:
@@ -451,24 +488,38 @@ class MainWindow(QMainWindow):
 
     def _settings_menu(self):
         m = QMenu(self)
+        a = m.addAction("Options…  (every setting in one place)", self.show_options)
+        a.setShortcut(QKeySequence("Ctrl+,"))
+        self.addAction(a)                          # the shortcut works on every page
+        m.addSeparator()
         sub = m.addMenu("Pads send")
         grp = QActionGroup(self)
+        routes = []
         for route, label in (("event+note", "Pad event + MIDI note (default)"),
                              ("event", "Pad event only (like the panel; menus, MODE + PAD)"),
                              ("note", "MIDI note only (sound/recording, no menus)")):
             a = QAction(label, self, checkable=True)
-            a.setChecked(route == self.link.pad_route)
             a.triggered.connect(lambda _=False, r=route: self._set_route(r))
             grp.addAction(a)
             sub.addAction(a)
+            routes.append((route, a))
         ch = m.addMenu("MIDI channel for notes")
         grp2 = QActionGroup(self)
+        chans = []
         for c in range(16):
             a = QAction(f"Channel {c + 1}", self, checkable=True)
-            a.setChecked(c == self.link.channel)
-            a.triggered.connect(lambda _=False, k=c: setattr(self.link, "channel", k))
+            a.triggered.connect(lambda _=False, k=c: ST.store.set("link.channel", k))
             grp2.addAction(a)
             ch.addAction(a)
+            chans.append((c, a))
+
+        def ticks():                               # the ticks come from the settings (the Options window may have
+            for r, a in routes:                    # changed them since the menu was last open)
+                a.setChecked(r == ST.store.get("link.pad_route"))
+            for c, a in chans:
+                a.setChecked(c == ST.store.get("link.channel"))
+        m.aboutToShow.connect(ticks)
+        ticks()
         m.addSeparator()
         self.stickers_act = a = m.addAction(self.STICKERS)  # the stickers are on MPC MODE's panel: set_mode greys it
         a.triggered.connect(lambda: (setattr(self.panel, "hints", not self.panel.hints), self.panel.update()))
@@ -479,8 +530,31 @@ class MainWindow(QMainWindow):
         return m
 
     def _set_route(self, r):
-        self.link.pad_route = r
+        ST.store.set("link.pad_route", r)         # the watch in __init__ sets link.pad_route
         self.say(f"Pads now send: {r}")
+
+    def show_options(self, section=None):
+        if self.options is None:
+            self.options = OptionsWindow(self)
+        self.options.show_section(section)
+
+    # ---- LIVE EDIT, the master switch in the top bar
+    def _live_clicked(self, on):
+        self.seqpage.writes.setChecked(on)        # its toggled -> SeqTrackPage._set_live: log, message, skins
+        self._sync_live()
+
+    def _sync_live(self):
+        on = bool(self.link.allow_writes)
+        b = self.live_btn
+        b.setChecked(on)
+        b.setText("●  LIVE EDIT: ON" if on else "○  LIVE EDIT: OFF")
+        b.setStyleSheet(f"QPushButton {{ font-weight: bold; color: {C['text_dim']}; padding: 5px 12px; }}"
+                        f"QPushButton:checked {{ color: {C['danger']}; border-color: {C['danger']};"
+                        f" background: #3a1612; }}")
+        b.setToolTip("LIVE EDIT, one switch for every page.\n"
+                     "ON: the app's edits (mutes, notes, pad sounds, trims) go straight into the MPC's memory.\n"
+                     "Nothing is written to the card or flash: SAVE on the MPC to keep them.\n"
+                     "OFF: the app only watches. Always OFF when the app starts.")
 
     def _fill_ports(self):
         m = self.port_menu
@@ -511,14 +585,14 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentIndex(i)
         self.switch.set(i)
         extra = self.extra_pages.get(i)                  # a page a skin added (skins.add_page), else None
-        self.remote.setVisible(extra["remote"] if extra else i in (1, 2, 3, 4))   # MPC MODE has the whole panel
+        self.remote.setVisible(extra["remote"] if extra else i in (1, 2, 3, 4, 5))   # MPC MODE has the whole panel
         self.stickers_act.setEnabled(i == 0)          # the stickers belong to MPC MODE's panel
         self.stickers_act.setText(self.STICKERS + ("" if i == 0 else "  ·  only in MPC MODE"))
         if extra:
             extra["focus"].setFocus()
             self.say(extra["message"])
             return
-        (self.panel, self.seqpage.grid, self.synthpage, self.history.list, self.samplepage.wave,
+        (self.panel, self.seqpage.grid, self.synthpage, self.history.list, self.samplepage.wave, self.fxpage.set_box,
          self.gridpage.grid if self.gridpage else None)[i].setFocus()
         self.say(("MPC MODE · click anything · press H for keyboard stickers",
                   "SEQ + TRACK · the MPC's sequence, live · click a track to highlight it, a note to see what it is"
@@ -527,6 +601,8 @@ class MainWindow(QMainWindow):
                   "HISTORY · everything you did on the MPC and in the app · click an edit (✎) to jump back to it",
                   "SAMPLE + PROG · open a WAV, chop it, the slices go on pads · BOUNCE TO MPC = program + samples "
                   "on the card",
+                  "EFFECTS · the MPC's EFFECT mode, live · effect set, FX1, FX2, master comp + EQ"
+                  + ("" if self.link.allow_writes else " · read-only"),
                   "DAW (parked) · grid: click to add, drag to move, right-click to delete, Ctrl+wheel to zoom")[i])
 
     def _bank_follow(self):
@@ -735,9 +811,15 @@ class MainWindow(QMainWindow):
             "• BOUNCE TO MPC: the WAVs + a .PGM to the card (and Documents/duncehatOS/bounces). On the MPC: LOAD → "
             "Program → the folder → the .PGM → DO IT.",
             "",
+            "EFFECTS",
+            "• The MPC's EFFECT mode: Effect set 1–20, FX1 / FX2 type and its settings, master compressor + EQ. "
+            "Read every 2 s (changes on the MPC show up). Changes: LIVE EDIT + MIDI Screen v20.",
+            "• Which pads are heard through FX1 / FX2: Eff send + Eff send level in the pad panel. Rates in beats "
+            "(Seq sync ON) are set on the MPC.",
+            "",
             "DAW: parked (start with --daw to see it).",
             "",
-            "Ctrl+1 … Ctrl+5 switch modes (Ctrl+6 = DAW with --daw) · F11 full screen"))
+            "Ctrl+1 … Ctrl+6 switch modes (Ctrl+7 = DAW with --daw) · F11 full screen"))
 
     def closeEvent(self, e):
         if self.gridpage:
@@ -799,29 +881,20 @@ class _SpinUndoKeys(QObject):
         return False
 
 
-def remember_view(page):
-    """View choices that survive a restart, in Documents/duncehatOS/settings.json (now: the 48 button in SEQ +
-    TRACK). Only the real app calls this (main()): tests build pages without it, so they start from the defaults."""
-    d = os.path.join(QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation), "duncehatOS")
-    path = os.path.join(d, "settings.json")
-    try:
-        with open(path, encoding="utf-8") as f:
-            saved = json.load(f)
-    except (OSError, ValueError):
-        saved = {}                                # no file yet (or a broken one): the defaults
-    if not isinstance(saved, dict):
-        saved = {}
-    page.all48_btn.setChecked(bool(saved.get("all48_tracks", False)))
-
-    def save(on):
-        saved["all48_tracks"] = bool(on)
-        try:
-            os.makedirs(d, exist_ok=True)
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(saved, f, indent=1)
-        except OSError:
-            pass                                  # not worth a message: it's only a view choice
-    page.all48_btn.toggled.connect(save)
+def bind_settings(win):
+    """The pages' own switches <-> settings.json (settings.py): each starts at its saved value and every click is
+    saved. Only the real app calls this (main()): tests build windows without it, so they start from the defaults
+    (test_settings.py calls it on purpose)."""
+    sp, sa, pr = win.seqpage, win.samplepage, win.samplepage.programs
+    for widget, key in ((sp.follow, "seq.follow"), (sp.sel_cb, "seq.click_selects"), (sp.audition_cb, "seq.audition"),
+                        (sp.fold_btn, "seq.fold"), (sp.all48_btn, "all48_tracks"), (sp.hide_cb, "seq.hide_muted"),
+                        (sp.pads_btn, "seq.show_pads"), (sp.seqs_btn, "seq.show_seqs"),
+                        (sp.seqs.unused_cb, "seqlist.unused"), (win.history.show_mpc, "history.mpc_actions"),
+                        (sa.hit_snap_cb, "sample.snap_hits"), (sa.snap_cb, "sample.snap_zero"),
+                        (sa.fade, "sample.fade_ms"), (sa.norm_cb, "sample.normalize"),
+                        (sa.play_mode, "sample.play_mode"), (sa.stereo_cb, "sample.stereo"),
+                        (pr.stereo_cb, "sample.stereo"), (pr.whole_cb, "programs.whole_break")):
+        ST.bind(widget, key)
 
 
 def _crash_log():
@@ -847,9 +920,10 @@ def main():
     app.setApplicationName(APP)
     skin = skins.pick(sys.argv)                   # None = Original; --skin NAME tries one without saving it
     skins.apply(app, skin, STYLESHEET)            # a skin's colours go in before any widget is built
+    ST.store.use_file()                           # Documents/duncehatOS/settings.json (before the window: debug.led)
     win = MainWindow(demo="--demo" in sys.argv, led_debug="--led-debug" in sys.argv, daw="--daw" in sys.argv,
                      live_writes="--live-writes" in sys.argv)
-    remember_view(win.seqpage)
+    bind_settings(win)
     skins.build(skin, win)                        # a skin's own pages / layout, on top of the normal window
     win.show()
     port = debug_port_from_argv(sys.argv)
