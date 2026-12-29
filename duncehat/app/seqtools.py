@@ -420,6 +420,8 @@ def why_not(live, writer):
         return "LIVE EDIT is off: switch it on (top bar) to change notes on the MPC"
     if L.recording:
         return "The MPC is recording: no changes now"
+    if live.hold():
+        return live.hold()
     if not live.seq or live._busy_writing() or live.reader.busy:
         return BUSY
     return None

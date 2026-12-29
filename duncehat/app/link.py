@@ -302,6 +302,17 @@ def wipe_warning(text):
     return ""
 
 
+# The MPC doesn't answer anything while it writes to the card (Save: Entire mem. took ~2 minutes, HW 2026-12-29). That
+# is not a lost link: when the last screen it sent was one of these, the app says "saving" instead of raising the alarm.
+SAVE_SCREENS = ("save:", "saving", "saveto", "folderexists", "fileexists")
+
+
+def save_screen(text):
+    """LCD text -> True when this is a SAVE page (or one of its questions)."""
+    flat = "".join(text.lower().split())
+    return any(key in flat for key in SAVE_SCREENS)
+
+
 # ------------------------------------------------------------------ the GUI-side object
 class Link(QObject):
     """Everything the GUI needs: send controls, and the MPC's state as far as we know it."""
@@ -319,6 +330,8 @@ class Link(QObject):
     dbg_reply = Signal(str, dict)        # replies tagged "dbg:…" (debugserver.py read-only peek)
     unit_reply = Signal(str, dict)       # replies tagged "unit:…" (unitsettings.py: the MPC's own global settings)
     fx_reply = Signal(str, dict)         # replies tagged "fx:…" (fx.py: EFFECT mode, PARAM_OP + record reads)
+    song_reply = Signal(str, dict)       # replies tagged "song:…" (song.py: SONG mode)
+    card_reply = Signal(str, dict)       # replies tagged "card:…" (card.py: the LOAD / SAVE pages)
     wipe_risk = Signal(str)              # the MPC screen says DO IT would wipe sample memory: why ("" = safe again)
     link_lost = Signal(bool)             # True: the MPC stopped answering (LED reads time out); False: back
 
@@ -374,6 +387,9 @@ class Link(QObject):
         self.wipe_seen_at = 0.0          # when such a screen was last on the MPC (time.time())
         self.confirm_doit = None         # GUI hook: confirm_doit(reason) -> True = send our DO IT anyway
         self.lost = False                # the MPC stopped answering (see LOST_AFTER)
+        self.on_save_page = False        # the last screen the MPC sent was a SAVE page (see SAVE_SCREENS)
+        self.card_job = False            # card.py is working the MPC's LOAD / SAVE pages: nobody else presses keys
+        self.card_busy = None            # "loading" / "saving": the MPC reads / writes the card and can't answer
         self._led_misses = 0             # LED reads in a row without a reply
         self._lcd_last = None            # LCD text as last received, and when it last changed
         self._lcd_at = 0.0
@@ -575,6 +591,8 @@ class Link(QObject):
 
     def _poll_leds(self):
         w = self.worker
+        if self.card_busy:
+            return                             # it can't answer now, and that's fine (card.py looks by itself)
         if not (w and self.connected) or w.reqs or (w.pending and w.pending.kind not in PIPE_KINDS):
             return                             # never delay the user's own presses (or a write in flight)
         # (reads in flight are fine: the poll goes after them. A full read and the background prefetch keep reads
@@ -587,12 +605,17 @@ class Link(QObject):
                 return                         # MPC is recording: see `recording`
             self._resync = False
         self._req("peek", (P.INPUT_OBJ + P.IN_LED_MASK, 13), "leds", tries=1, timeout=0.3)
-        # Same moment: which sequence + track the MPC is on (4 bytes, cheap: the two u16s sit next to each other).
-        # Not during the one-off LED check while recording: every SysEx we send then can end up in the recording.
-        if not self._quiet:
-            self._req("peek", (P.CUR_SEQ, 4), "track", tries=1, timeout=0.3)
-            if self.playing or self.mpc_next:            # the queued next sequence matters only around playback
-                self._req("peek", (P.NEXT_SEQ, 2), "nextseq", tries=1, timeout=0.3)
+
+    def _poll_track(self):
+        """Right after an LED reading: which sequence + track the MPC is on (4 bytes, cheap: the two u16s sit next to
+        each other). Not while the MPC records: every SysEx we send then ends up in the recording. That's also why it
+        waits for the LEDs instead of going out together with them: when REC was pressed on the MPC itself, the LED
+        reading is how we find out, and the reads sent along with it used to land in the take too (2026-12-29)."""
+        if self._quiet:
+            return
+        self._req("peek", (P.CUR_SEQ, 4), "track", tries=1, timeout=0.3)
+        if self.playing or self.mpc_next:                # the queued next sequence matters only around playback
+            self._req("peek", (P.NEXT_SEQ, 2), "nextseq", tries=1, timeout=0.3)
 
     def _on_track(self, b):
         """Reply to the sequence + track read: two u16, low byte first. Outside 1..99 / 1..48 = not a real reading."""
@@ -679,6 +702,11 @@ class Link(QObject):
         self.pad_hit.emit(absolute, vel)
         if on:
             self.sent.emit(f"PAD {i + 1} ({'ABCD'[self.bank]}{i + 1:02d}) vel {vel}")
+
+    def pad_event(self, i, velocity=100):
+        """Only the OS's pad event (pad i = 0..11 of the bank), press + release: for pages that ask for a pad."""
+        self._req("event", (P.EV_PAD, i, velocity))
+        self._req("event", (P.EV_PAD, i, 0))
 
     def play_pad_note(self, absolute, velocity, on=True):
         """For the grid editor: play an absolute pad (0..47) through its MIDI note, whatever the bank."""
@@ -774,7 +802,7 @@ class Link(QObject):
 
     def _subscribe(self):
         """MIDI Screen v11 publishes pad names, mixer and memory only while an app asks CAPS now and then."""
-        if self._quiet:
+        if self._quiet or self.card_busy:
             return                             # MPC is recording: see `recording`
         if self.version is None:
             self._req("ping", (), "ping", tries=1, timeout=0.6)
@@ -820,7 +848,9 @@ class Link(QObject):
                 self._lcd_last = list(d["codes"])
                 self._lcd_at = time.time()
                 self._lcd_checked = False
-                reason = wipe_warning("".join(lcdfont.char_for_code(c)[0] for c in d["codes"]))
+                text = "".join(lcdfont.char_for_code(c)[0] for c in d["codes"])
+                self.on_save_page = save_screen(text)
+                reason = wipe_warning(text)
                 if reason:
                     self.wipe_seen_at = time.time()
                 if reason != self.wipe_reason:
@@ -865,6 +895,12 @@ class Link(QObject):
         if tag.startswith("fx:"):
             self.fx_reply.emit(tag, d)
             return
+        if tag.startswith("song:"):
+            self.song_reply.emit(tag, d)
+            return
+        if tag.startswith("card:"):
+            self.card_reply.emit(tag, d)
+            return
         if tag.startswith("usb:"):
             self.usb_reply.emit(tag, d)
             return
@@ -879,11 +915,14 @@ class Link(QObject):
         if tag == "leds":
             if not d.get("timeout"):
                 self._on_leds(d.get("bytes") or [])
+                self._poll_track()
             else:
                 self._led_misses += 1
                 if self._led_misses >= self.LOST_AFTER and not self.lost:
                     self.lost = True
-                    self.link_lost.emit(True)
+                    self.status.emit(*(("the MPC is saving to the card…", "wait") if self.on_save_page
+                                       else ("the MPC doesn't answer", "error")))   # the light at the top agrees
+                    self.link_lost.emit(True)                                       # with the banner
             return
         if tag == "track":
             if not d.get("timeout"):
@@ -924,7 +963,30 @@ class Link(QObject):
         self._led_misses = 0
         if self.lost:
             self.lost = False
+            self.status.emit("link up" + (f" · MIDI Screen v{self.version}" if self.version else ""), "ok")
             self.link_lost.emit(False)
+
+    def set_card_busy(self, what):
+        """card.py: the MPC starts ("loading" / "saving") or is done (None). Calm text and light instead of an alarm."""
+        self.card_busy = what
+        self._led_misses = 0
+        if what:
+            self.status.emit(f"the MPC is {what}…", "wait")
+        elif self.connected and not self.lost:
+            self.status.emit("link up" + (f" · MIDI Screen v{self.version}" if self.version else ""), "ok")
+
+    def hold_text(self):
+        """Why nothing should be sent to the MPC right now (it isn't answering), or None. Clicks sent then only pile
+        up or end in a puzzling error a moment later."""
+        if self.card_busy:
+            return f"The MPC is {self.card_busy}: wait until it's done, then try again"
+        if self.card_job:
+            return "The app is using the MPC's LOAD / SAVE page: one moment"
+        if not self.lost:
+            return None
+        if self.on_save_page:
+            return "The MPC is saving to the card: wait until it's done, then try again"
+        return "The MPC doesn't answer right now: nothing sent"
 
     def _on_midi_in(self, status, a, b):
         kind, ch = status & 0xF0, status & 0x0F

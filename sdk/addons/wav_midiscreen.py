@@ -70,7 +70,7 @@ MBSEQ, CPART, CACT, CN, CHOPF = [pg.alloc_slot() for _ in range(5)]   # tagli: s
 pg.defaults[MBSEQ] = -1
 LASTCUR, PSEQ = pg.alloc_slot(), pg.alloc_slot(default=-1)   # cursore mandato, contatore ascolto mandato
 RXQ, RXQ_END, RXWR = 0x8848CBF8, 0x8848CC77, 0x881C067C
-VER = 21                  # v21: DO IT on the MPC ends USB mode (cable stays in).  v20: PARAM_OP (OS parameter manager get / set: EFFECT mode + unit settings, with the DSP update).  v19: SEQ_DUMP (events as byte differences, ~2.4x fewer bytes than PEEK7).  v18: PEEK7 (packed7 PEEK, 63 B) + HASH (FNV-1a of a range) for fast app loads.  v17: USB_OP writes the USB control register like JJOS (2nd connect works). v16: USB_OP (USB mode on / off without a cable pull).  v15: TRACK_OP (mute / solo / solo switch / redraw with the OS's own routines).  v13 (duncehat fork): NOTE_ADD / NOTE_DEL / NOTE_MOVE, see note_subs (v12: TX copy in pieces)
+VER = 22                  # v22: PARAM_OP also takes the SONG group (6): select song, step, sequence, repeats.  v21: DO IT on the MPC ends USB mode (cable stays in).  v20: PARAM_OP (OS parameter manager get / set: EFFECT mode + unit settings, with the DSP update).  v19: SEQ_DUMP (events as byte differences, ~2.4x fewer bytes than PEEK7).  v18: PEEK7 (packed7 PEEK, 63 B) + HASH (FNV-1a of a range) for fast app loads.  v17: USB_OP writes the USB control register like JJOS (2nd connect works). v16: USB_OP (USB mode on / off without a cable pull).  v15: TRACK_OP (mute / solo / solo switch / redraw with the OS's own routines).  v13 (duncehat fork): NOTE_ADD / NOTE_DEL / NOTE_MOVE, see note_subs (v12: TX copy in pieces)
 DIN_CHUNK = 16            # bytes copied per blocked stretch (v11: the whole packet, up to 70 B)
 # v8 (2026-10-16) VISTE (docs/PROTOCOL.md §4.2): ogni vista viva della cassetta B+VBOX_OFF (battito < VALIVE) e' mandata
 #   quando il suo seq cambia e ogni VKEEP:  F0 7D 30 vista ver seq parte nparti <packed7 di <= VPART_B byte> chk F7
@@ -571,6 +571,12 @@ PARAM_OP, PRM_LEN = 0x26, 11                                       # RXN = 7D 26
 POP_GET, POP_SET = 1, 2
 OS_PARAM, PM_GET, PM_SET = 0x884E5CD0, 0x10, 0x11                   # msg {u32 cmd, s32 value, u32 0, u32 id}
 PRM_GROUPS = (1, 8)
+# v22 (duncehat, 2026-12-29) SONG: group 6 of the same manager (setter 0x884F1F88, getter 0x884F2158). The app writes a
+#   song record with POKE (0x881D89F8 + song x 0x214) and then SETs id 1 (select song): the OS points at the song again and
+#   rebuilds its bar / tick tables (0x884BE724), like the SONG page does. ONLY these ids: 1 song, 3 step, 4 sequence of
+#   the step, 7 repeats. 2 (song name) and 5 (sequence name) take a POINTER as value (GET would write text there): never.
+#   SET only while stopped (status 5 while playing / recording: the sequencer walks the song record).
+PRM_SONG, PRM_SONG_IDS = 6, (1, 3, 4, 7)
 ST_NOPRM = 10
 PMSG = [pg.alloc_buf(16) + 4 * i for i in range(1)][0]
 PMSG = [PMSG + 4 * i for i in range(4)]                            # 16 contiguous bytes (alloc_buf: no per-slot init code)
@@ -579,7 +585,7 @@ def prm_subs(m):
     """v20: ms_prm = PARAM_OP (continues ms_cmd's dispatcher: r10 = reply, after F0 7D 27 id). OS calls keep r8-r14:
     r8 = param id, r9 = value, r11 = op, r14 = status. Ends at ms_chk."""
     a = m.a
-    e_bad, e_nop, rep_, get_ = [m.newlabel(x) for x in ('pbad', 'pnop', 'prep', 'pget')]
+    e_bad, e_nop, rep_, get_, e_run = [m.newlabel(x) for x in ('pbad', 'pnop', 'prep', 'pget', 'prun')]
     def os_call(addr): m.imm32(addr, 2); a.jsr(2); a.nop()
     def rxb(off, rd): m.imm32(RXBUF + off, 1); a.movb_ld(1, rd); a.extu_b(rd, rd)
     def rx21(off, rd):                                                   # rd = b0 | b1 << 7 | b2 << 14 (r0, r1 used)
@@ -604,9 +610,21 @@ def prm_subs(m):
     m.pool_jump()
     a.mov_rm_rn(8, 0); a.extu_w(0, 0); a.tst_rr(0, 0); m.bt_far(e_bad)                  # id 0 = nothing
     a.mov_rm_rn(8, 0); a.shlr16(0)
-    ok_g = m.newlabel('pgok')
-    a.mov_imm(PRM_GROUPS[0], 1); a.cmpeq(1, 0); a.bt_lbl(ok_g)
-    a.mov_imm(PRM_GROUPS[1], 1); a.cmpeq(1, 0); m.bf_far(e_bad)
+    ok_g, song_, sidok = m.newlabel('pgok'), m.newlabel('psong'), m.newlabel('psidok')
+    a.mov_imm(PRM_GROUPS[0], 1); a.cmpeq(1, 0); m.bt_far(ok_g)
+    a.mov_imm(PRM_GROUPS[1], 1); a.cmpeq(1, 0); m.bt_far(ok_g)
+    a.mov_imm(PRM_SONG, 1); a.cmpeq(1, 0); m.bf_far(e_bad)
+    m.pool_jump()
+    a.mov_rm_rn(8, 0); a.extu_w(0, 0)                                    # v22: SONG, only the ids without pointers
+    for i_ in PRM_SONG_IDS: a.mov_imm(i_, 1); a.cmpeq(1, 0); a.bt_lbl(sidok)
+    a.movl_pool(e_bad, 2); a.jmp(2); a.nop()
+    a.deflabel(sidok)
+    a.mov_imm(POP_SET, 0); a.cmpeq(0, 11); a.bf_lbl(song_)               # reading is fine while playing
+    m.imm32(SQ_STATE, 1); a.movl_ld(1, 0)
+    a.mov_imm(1, 1); a.cmpeq(1, 0); m.bt_far(e_run)
+    a.mov_imm(2, 1); a.cmpeq(1, 0); m.bt_far(e_run)
+    a.deflabel(song_)
+    m.pool_jump()
     a.deflabel(ok_g)
     m.pool_jump()
     a.mov_imm(POP_GET, 0); a.cmpeq(0, 11); m.bt_far(get_)
@@ -619,7 +637,7 @@ def prm_subs(m):
     m.imm32(PMSG[1], 1); a.movl_ld(1, 9); a.mov_imm(ST_OK, 14)
     a.movl_pool(rep_, 2); a.jmp(2); a.nop()
     m.pool_jump()
-    for lbl, st_ in ((e_bad, ST_BAD), (e_nop, ST_NOPRM)):
+    for lbl, st_ in ((e_bad, ST_BAD), (e_nop, ST_NOPRM), (e_run, ST_PLAY)):
         a.deflabel(lbl); a.mov_imm(st_, 14); a.mov_imm(0, 9); a.movl_pool(rep_, 2); a.jmp(2); a.nop()
     m.pool_jump()
     a.deflabel(rep_)                                                                      # status, value in 3 x 7 bits
@@ -2458,11 +2476,49 @@ if __name__ == '__main__':
     print("     (a type change waits up to %d audio frames = %.1f ms for the DSP, in the main loop like the EFFECT page)" % (pwait[0], pwait[0] / 44.1))
     for name, args, kw in (("chk", (POP_GET, 0x80001), dict(bad_chk=True)), ("length", (POP_GET, 0x80001), dict(extra=True)),
                            ("op 9", (9, 0x80001), {}), ("group 4 (pads: POKE)", (POP_SET, 0x40025, 1), {}),
-                           ("group 0", (POP_GET, 0x00005), {}), ("id 0", (POP_SET, 0x80000, 1), {})):
+                           ("group 0", (POP_GET, 0x00005), {}), ("id 0", (POP_SET, 0x80000, 1), {}),
+                           ("song name = a pointer", (POP_SET, 0x60002, 1), {}), ("song name get", (POP_GET, 0x60002), {}),
+                           ("song seq name", (POP_GET, 0x60005), {}), ("song tempo", (POP_SET, 0x60006, 900), {}),
+                           ("song id 8", (POP_GET, 0x60008), {})):
         before = fx_bytes(); pseen.clear()
         st_, v_ = preq(*args, **kw)
         assert (st_, v_) == (ST_BAD, 0) and fx_bytes() == before and OS_PARAM not in pseen, (name, st_, v_)
-    print("  ok v20 refused without calling the OS: bad request 3 (chk, length, op, group 4 / 0, id 0)")
+    print("  ok v20 refused without calling the OS: bad request 3 (chk, length, op, group 4 / 0, id 0, song names)")
+    # ---- v22 (duncehat) tests: the SONG group through the REAL OS setters ----
+    SONGS, SONG_LEN, SONG_CUR, SONG_PTR, SONG_STEP = 0x881D89F8, 0x214, 0x881D3B8C, 0x8847CBC4, 0x8847CBBE
+    BAR_TAB, BAR_TOT = 0x88482E5C, 0x88483E5C                                      # bars before step n; bars of the song
+    song = lambda n: SONGS + n * SONG_LEN
+    def srd(n_, k_=SONG_LEN): b_, o_ = e._region(n_); return bytes(b_[o_:o_ + k_])
+    def swr(a_, d_):
+        for i_, v_ in enumerate(d_): h.ram_w8(a_ + i_, v_)
+    assert SONG_LEN * 21 + SONGS == ARENA_LO                                       # songs end where the sequences start
+    swr(SONGS, bytes(21 * SONG_LEN)); swr(BAR_TAB, bytes(0x1010))
+    h.ram_w32(SQ_STATE, 0); h.ram_w32(LOCKC, 0)
+    n_, bars_ = 7, 4                                                               # one sequence: number 7, 4 bars of 4/4
+    b7_ = bytearray(0x1C20); struct.pack_into('<I', b7_, 0, 0x1C20); b7_[4:8] = b'Seq7'; b7_[0x15] = n_
+    struct.pack_into('<H', b7_, 0x1C, bars_); struct.pack_into('<H', b7_, 0x20, 1200)
+    for i_ in range(1000): struct.pack_into('<I', b7_, 0x30 + 4 * i_, 0x60 << 24 | 384 * i_)
+    b7_[0x1C10:0x1C20] = struct.pack('<I', 0x7FFFFFFF) + b'\xFF' * 12
+    swr(ARENA_LO, bytes(b7_) + bytes(4))
+    pseen.clear()
+    assert preq(POP_SET, 0x60001, 3) == (0, 3) and e.rd(SONG_CUR, 2) == 3 and h.ram_r32(SONG_PTR) == song(3)
+    assert OS_PARAM in pseen and OS_REDRAW in pseen and srd(song(3)) == bytes(SONG_LEN)     # looking makes no song
+    r_ = bytearray(SONG_LEN); r_[0:6] = b'Song03'; r_[0x11] = 1; r_[0x14:0x16] = bytes([n_, n_])   # what the app POKEs
+    r_[0x114:0x214] = bytes([1]) * 256; r_[0x114] = 4
+    swr(song(3), r_); assert h.ram_r32(BAR_TOT) == 0                               # POKE alone: the OS's tables are old
+    assert preq(POP_SET, 0x60001, 3) == (0, 3) and h.ram_r32(BAR_TOT) == 5 * bars_ and h.ram_r32(BAR_TAB + 4) == 4 * bars_
+    assert srd(song(3)) == bytes(r_) and srd(song(2)) == srd(song(4)) == bytes(SONG_LEN)   # selecting changes no song
+    assert preq(POP_SET, 0x60003, 2) == (0, 2) and e.rd(SONG_STEP, 1) == 1 and preq(POP_GET, 0x60007) == (0, 1)
+    assert preq(POP_SET, 0x60007, -1) == (0, -1) and e.rd(song(3) + 0x115, 1) == 0xFF        # HOLD
+    assert preq(POP_GET, 0x60004) == (0, n_) and preq(POP_SET, 0x60001, 99) == (0, 20)       # the OS clamps: 1..20
+    b_ = srd(SONGS, 21 * SONG_LEN)
+    for st_ in (1, 2):
+        h.ram_w32(SQ_STATE, st_); pseen.clear()
+        assert preq(POP_SET, 0x60001, 3) == (ST_PLAY, 0) and OS_PARAM not in pseen and srd(SONGS, 21 * SONG_LEN) == b_
+        assert preq(POP_GET, 0x60001) == (0, 20)                                             # reading stays allowed
+    h.ram_w32(SQ_STATE, 0); swr(SONGS, bytes(21 * SONG_LEN)); h.ram_w16(SONG_CUR, 0); h.ram_w32(SONG_PTR, 0)
+    print("  ok v22 SONG: POKE a record + select song = the OS's bar tables right; step, repeats, HOLD, clamp 1..20;")
+    print("     select while playing / recording refused (5), nothing called; name ids (pointers) refused")
     e.step = pstep0
     del e.mmio_r[USB_REG1]; del e.mmio_w[USB_CTRL]
     e.step = ustep

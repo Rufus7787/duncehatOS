@@ -237,7 +237,7 @@ for want in ("LIVE EDIT", "piano roll", "12 LEVELS", "SEQUENCES", "Fix tempo", "
     assert want in h, want
 lines = h.split("\n")
 assert not any(ln.startswith(" ") for ln in lines), [ln for ln in lines if ln.startswith(" ")]
-daw = [ln for ln in lines if "DAW" in ln and "Ctrl+6" not in ln]
+daw = [ln for ln in lines if "DAW" in ln and "Ctrl+1" not in ln]
 assert len(daw) == 1 and len(daw[0]) < 60, daw
 print(f"ok  8. help: SEQ + TRACK up to date, {len(lines)} lines, no hard breaks inside a bullet, DAW = {daw[0]!r}; "
       f"box {box_size[0].width()} x {box_size[0].height()} (fits a 1366 x 740 screen)")

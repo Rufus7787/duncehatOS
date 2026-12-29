@@ -23,8 +23,9 @@ import time
 
 from PySide6.QtCore import Qt, QObject, QTimer, Signal
 from PySide6.QtWidgets import (QWidget, QMenu, QGridLayout, QHBoxLayout, QVBoxLayout, QLabel, QPushButton, QSlider,
-                               QDoubleSpinBox, QButtonGroup, QComboBox)
+                               QButtonGroup, QComboBox)
 
+from spin import DoubleSpinBox
 from theme import C
 
 PROG_BASE, PROG_IDX, PROG_SIZE = 0x8837B5AC, 0x8847C0E2, 0x1F98
@@ -115,6 +116,7 @@ class ProgLive(QObject):
         self.raw = None
         self._step = None
         self._again = False
+        self._new_names = False       # a sample was put on a pad: read the 48 names again (names_again)
         self._buf = b""
         self._names_q = []
         self._names = [""] * PADS
@@ -173,6 +175,12 @@ class ProgLive(QObject):
         self._step = "idx"
         self.link.peek(PROG_IDX, 2, f"{self.tag}:idx")
 
+    def names_again(self):
+        """The program is the same, but what's on its pads isn't (LOAD sample onto a pad). Busy now = at the next look."""
+        self._new_names = True
+        if self.active:                      # (a panel you can't see now reads them when its page opens)
+            self.refresh()
+
     def _watch(self):
         if not self.active:
             return
@@ -214,8 +222,8 @@ class ProgLive(QObject):
             idx = struct.unpack("<H", b[:2])[0] if len(b) >= 2 else 0
             self.mpc_prog = idx
             target = idx if self.view is None else self.view
-            if target != self.prog:           # another program: its name, then all 48 sample names (48 PEEKs)
-                self.prog = target
+            if target != self.prog or self._new_names:     # another program: its name, then all 48 sample names (48 PEEKs)
+                self.prog, self._new_names = target, False
                 self._names_q = list(range(PADS))
                 self._names = [""] * PADS
                 self._step = "pname"
@@ -510,7 +518,8 @@ class PadPanel(QWidget):
             row = rows["num"]
             rows["num"] += 1
             if name == "tune":
-                w = QDoubleSpinBox()
+                w = DoubleSpinBox()
+                w.setKeyboardTracking(False)     # typing: one write, on Enter (it was one per digit + one more)
                 w.setRange(lo / 100, hi / 100)
                 w.setDecimals(2)
                 w.setSingleStep(1.0)

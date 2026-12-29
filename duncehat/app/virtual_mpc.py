@@ -15,8 +15,6 @@ MODE_PAGES = {              # pad (0-based) -> page, from the panel print
     0: "SLIDER", 1: "LOAD", 2: "SAVE", 3: "RECORD", 4: "TRIM", 5: "PROGRAM", 6: "MIDI/SYNC", 7: "OTHER",
     8: "EFFECT", 9: "SEQ EDIT", 10: "STEP EDIT", 11: "SONG",
 }
-FILES = ["AUTOLOAD.ALL", "DJ-Hip_Set.PGM", "DRUMS2.PGM", "ARUMS2.PGM", "NJEMTOPJDNG.PGM", "Sunny_Set.PGM",
-         "Top_Set.PGM", "emptyprogram.PGM", "KICK_01.WAV", "SNARE_02.WAV", "HAT_CL.WAV"]
 PADS = ["KICK_01", "SNARE_02", "HAT_CL", "HAT_OP", "CLAP_X", "RIM_09", "TOM_LO", "TOM_HI", "PERC_3", "VOX_HEY",
         "BASS_C1", "STAB_F"] + [""] * 36
 UNIT_G = 0x88483F88                     # the OS's global settings object (unitsettings.py)
@@ -151,6 +149,8 @@ class VirtualMPC:
         self.mem = {}                    # bytes written with POKE
         self.tc_word = (2 << 13) | (50 << 6) | (2 << 3)   # Timing Correct 1/16, swing 50% (P.TC_WORD), tap average 2
         self.menu_keys_off = False
+        from vcard import FakeCard
+        self.card = FakeCard(self)       # the LOAD / SAVE pages and what's on the card (card.py)
         self.field = 1               # MAIN: 0 = bar, 1 = tempo, 2 = sequence
         self.list_pos = 0
         self.shift = False
@@ -178,7 +178,7 @@ class VirtualMPC:
         self.seq_dummy = False           # True = the MPC is on an unused number (pointer on the OS's empty template)
         self.usb_on = False                      # USB_OP (v16): LOAD page Type = USB
         self.ls_mode = 0                         # LOAD page function 0 Load .. 3 USB
-        self.ms_version = P.PARAMOPS_VERSION     # MIDI Screen version it answers to PING (tests set 14 for the old path)
+        self.ms_version = P.SONGOPS_VERSION      # MIDI Screen version it answers to PING (tests set 14 for the old path)
         self.reply_bytes = 0                     # bytes of PEEK / PEEK7 / HASH / SEQ_DUMP replies (as on the cable)
         self.hashes = 0                          # HASH requests answered (tests: the cache checks instead of reading)
         self.peek_bytes = 0                      # bytes sent back by PEEK / PEEK7 (tests: how much was read)
@@ -196,11 +196,19 @@ class VirtualMPC:
         for key, v in (("fx1.type", 7), ("fx1.rev.time", 40), ("fx1.rev.level", 60), ("fx1.rev.damp", 12)):
             q = fx.BY_KEY[key]
             demo[q.off:q.off + 2] = bytes(q.to_bytes(v))
+        # SONG mode (song.py): 21 records (number 0 unused), song 1 = Verse x2, Chorus, Break, Verse
+        import song as SG
+        self.songs = bytearray(SG.REC * (SG.SONGS + 1))
+        self.songs[SG.REC:2 * SG.REC] = SG.build("Song01", [(3, 2), (7, 1), (12, 1), (3, 1)])
+        self.song, self.song_step, self.song_rep = 1, 0, 0
+        self.song_field = 0                      # the SONG page's 'Edit select' line
+        self.song_tables = 0                     # how often the OS built its bar tables (tests)
         self.fx_writes = []                      # (key, value) of every PARAM_OP SET (tests)
         self.tempo = 92.0                # lives in the sequence header (+0x20, x10), like on the real MPC
         self.play_t0 = None
         # program #0 in "RAM", laid out like the real one (progedit.py / tools/prog_probe.py)
         prog = bytearray(P.PROG_STRIDE)
+        self.pad_names = list(PADS)      # what the PADS view sends; LOAD puts a sample on a pad: vcard.py changes it
         for p, name in enumerate(PADS):
             o = 0x18 + p * 0xA4
             prog[o:o + 16] = name.encode()[:16].ljust(16, b"\0")
@@ -333,6 +341,17 @@ class VirtualMPC:
             return 3, 0
         op, pid, val = body[3], P.dec21(body[4:7]), P.dec21(body[7:10])
         grp, i = pid >> 16, pid & 0xFFFF
+        if grp == 6 and self.ms_version >= P.SONGOPS_VERSION and i in (1, 3, 4, 7) and op in (P.POP_GET, P.POP_SET):
+            if op == P.POP_SET and self.playing:
+                return P.NOTE_PLAYING, 0
+            if i == 1:
+                if op == P.POP_SET:                             # select song = to its first step + that sequence
+                    self.song = max(1, min(20, val))
+                    self.song_tables += 1
+                    self._song_goto(0)
+                    self.redraws += 1
+                return 0, self.song
+            return P.PARAM_NOT_TAKEN, 0                         # (the app doesn't use the others)
         if grp not in (1, 8) or i == 0 or op not in (P.POP_GET, P.POP_SET):
             return 3, 0
         q = next((x for x in fx.ALL if x.pid == i), None) if grp == 8 else None
@@ -351,6 +370,18 @@ class VirtualMPC:
             self.redraws += 1
         rec = self.fx_recs[self.fx_set]
         return 0, (self.fx_set if q is fx.SET else q.from_record(rec) + q.bias)
+
+    def _song_goto(self, step):
+        """Like the OS's 884B7EE2: to this step of the current song (at most the first empty one) + select its
+        sequence. False = nothing to play there (end of song, or repeats 0)."""
+        import song as SG
+        o = SG.REC * self.song
+        n = next((k for k in range(256) if not self.songs[o + SG.STEPS + k]), 255)
+        self.song_step, self.song_rep = min(step, n), 0
+        seq = self.songs[o + SG.STEPS + self.song_step]
+        if seq:
+            self._select(seq)
+        return bool(seq and self.songs[o + SG.REPS + self.song_step])
 
     def track_op(self, body):
         """MIDI Screen v15 TRACK_OP -> (status, bits). Same checks as the add-on (trk_subs) and the OS setters
@@ -500,6 +531,8 @@ class VirtualMPC:
         self.out.append([0xF0] + list(body) + [0xF7])
 
     def receive(self, raw):
+        if self.card.deaf():
+            return                               # reading / writing the card: the real MPC doesn't answer either
         if raw[0] == 0xF0:
             body = raw[1:-1]
             if len(body) < 3 or body[0] != P.OPEN500:
@@ -515,6 +548,7 @@ class VirtualMPC:
                 self.sysex(b + [P.chk(b, 1, len(b))])
                 self.publish_views()
             elif cmd == P.POKE:
+                import song as SG
                 addr, n = P.num7(body, 3, 5), body[8]
                 nib = body[9:9 + 2 * n]
                 for k in range(n):
@@ -523,6 +557,10 @@ class VirtualMPC:
                         self.seq_blk[addr + k - self.seq_addr] = v      # writes into the sequence (mute...)
                     elif self._poke_arena(addr + k, v):
                         pass                                            # another sequence's block (Fix tempo...)
+                    elif 0 <= addr + k - SG.BASE < len(self.songs):
+                        self.songs[addr + k - SG.BASE] = v              # a song (song.py)
+                    elif addr + k == SG.EDIT_FIELD:
+                        self.song_field = v
                     elif P.TC_WORD <= addr + k < P.TC_WORD + 2:
                         sh = 8 * (addr + k - P.TC_WORD)
                         self.tc_word = (self.tc_word & ~(0xFF << sh)) | (v << sh)
@@ -681,6 +719,9 @@ class VirtualMPC:
 
     def peek(self, addr, n):
         import seqread
+        got = self.card.peek(addr, n)
+        if got is not None:
+            return got
         if self.synth and addr in self.synth.mem:           # HUB table + Mono Synth add-on
             return [self.synth.mem.get(addr + i, 0) for i in range(n)]
         if addr == seqread.LIT_A:                          # note player's voice-trigger literal: stock, or the
@@ -692,6 +733,18 @@ class VirtualMPC:
             return list(self.seq_addr.to_bytes(4, "little"))[:n]
         if addr == P.SOLO_SWITCH:
             return [self.solo_switch & 0xFF, 0][:n]
+        import song as SG
+        if SG.BASE <= addr < SG.BASE + len(self.songs):                 # the 20 songs
+            off = addr - SG.BASE
+            return (list(self.songs[off:off + n]) + [0] * n)[:n]
+        if addr == SG.CUR_SONG:
+            return [self.song, 0][:n]
+        if addr == SG.POS:
+            return [int(self.page == "SONG"), 0, self.song_step, self.song_rep][:n]
+        if addr == SG.EDIT_FIELD:
+            return [self.song_field][:n]
+        if addr == SG.PLAY_STATE:
+            return [int(self.playing), 0, 0, 0][:n]
         import fx
         if addr == fx.CUR_SET:
             return [self.fx_set & 0xFF, self.fx_set >> 8][:n]
@@ -770,7 +823,7 @@ class VirtualMPC:
         mix = [2, 0, self.bank] + [100 - (i * 7) % 40 for i in range(48)]
         self.view(P.VIEW_MIX, mix)
         pads = [2, 0]
-        for name in PADS:
+        for name in self.pad_names:
             pads += list(name.encode()[:16].ljust(16, b"\0"))
         self.view(P.VIEW_PADS, pads)
 
@@ -790,6 +843,9 @@ class VirtualMPC:
             self.solo_switch = int(self.page == "MUTE" and getattr(self, "mute_solo", False))
 
     def _on_event(self, typ, code, data):
+        if self.page in ("LOAD", "SAVE") and self.card.on_event(typ, code, data):
+            self.screen(force=True)
+            return
         if typ == P.EV_WHEEL:
             delta = data - (1 << 32) if data & 0x80000000 else data
             self.on_wheel(delta)
@@ -801,6 +857,8 @@ class VirtualMPC:
         if typ == P.EV_PRESS and P.PAD_KEY0 <= code < P.PAD_KEY0 + 12:
             if self.page == "MODE":
                 self.page = MODE_PAGES[code - P.PAD_KEY0]
+                if self.page in ("LOAD", "SAVE"):
+                    self.card.open(self.page)
                 self.menu_keys_off = False
                 self.list_pos = 0
                 self.wave_sent = False
@@ -823,8 +881,6 @@ class VirtualMPC:
         if typ != P.EV_PRESS:
             return
         if code == P.KEY_DOIT:                          # what the OS posts for 12 LEVELS on a DO IT page
-            if self.page in ("LOAD", "SAVE"):
-                self.flash(("Loading " if self.page == "LOAD" else "Saving ") + FILES[self.list_pos % len(FILES)])
             return
         if code == P.KEY_CANCEL:                        # ... and for FULL LEVEL on a CANCEL page
             self.page = "MAIN"
@@ -837,6 +893,9 @@ class VirtualMPC:
         elif name == "ERASE":
             self.erase_held = True
             self.flash("Erase: hit pad   to erase notes")
+        elif name in ("PLAY", "PLAY_START") and self.page == "SONG" and (
+                self.song_field > 1 or (name == "PLAY_START" and not self._song_goto(0))):
+            pass            # like the real OS: the SONG page only plays on Song select / Assign seq, and only real steps
         elif name in ("PLAY", "PLAY_START", "REC_PLAY", "OVERDUB_PLAY"):
             if name == "PLAY_START":
                 self.bar, self.beat = 1, 1
@@ -958,7 +1017,17 @@ class VirtualMPC:
                 self.beat += 1
                 if self.beat > 4:
                     self.beat, self.bar = 1, self.bar + 1
-                    if self.bar > 8:
+                    if self.page == "SONG":                      # song mode: the sequence's own bars, repeats, next
+                        import song as SG
+                        import seqread as S
+                        if self.bar > (self.seq_blk[S.BARS_OFF] | self.seq_blk[S.BARS_OFF + 1] << 8):
+                            self.bar = 1
+                            r = self.songs[SG.REC * self.song + SG.REPS + self.song_step]
+                            if r < 128:                          # (more = HOLD)
+                                self.song_rep += 1
+                                if self.song_rep == r:
+                                    self.playing = self._song_goto(self.song_step + 1)
+                    elif self.bar > 8:
                         self.bar = 1
                         if self.next_seq:                        # loop end: the queued sequence takes over
                             self._select(self.next_seq)          # number AND block (was: number only)
@@ -992,8 +1061,7 @@ class VirtualMPC:
         if p == "MODE":
             return "MODE: press a pad (1=SLD 2=LOAD..)", -1
         if p in ("LOAD", "SAVE"):
-            f = FILES[k % len(FILES)]
-            return f"{p:<6}{'CARD':>10}" + f"{f[:16]:<16}", 16
+            return self.card.text()
         if p == "TRIM":
             s, e, n = self.trim
             return f"TRIM {PADS[0]:<11}" + f"St:{s:<5} End:{e:<4}", 19
@@ -1020,6 +1088,11 @@ class VirtualMPC:
             return "Timing correct  " + "Note: 1/16  Sw:50", 27
         if p == "METRONOME":
             return "Count in: REC   " + "Click: 1/4  Vol:80"[:16], 24
+        if p == "SONG":
+            import song as SG
+            if self.playing:
+                return f"Now:{self.bar:03d}.{self.beat:02d}      " + f"Sg:{self.song:02d} Step:{self.song_step + 1:03d}", -1
+            return f"{SG.EDITS[self.song_field]:<16}" + f"Sg:{self.song:02d}-Song{self.song:02d}", 0
         if p == "MUTE":
             # real field texts (firmware TrackMutePageBuilder): 'Track MUTE' / 'Track SOLO'; row = M muted, . plays
             # like the real OS: the row is drawn when the page is OPENED (pressing [TRACK MUTE] on it doesn't redraw)

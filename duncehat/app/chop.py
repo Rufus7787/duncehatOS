@@ -33,21 +33,29 @@ def transients(data, rate, sensitivity=50, min_gap_ms=60):
     whose energy jumps by more than a threshold over the two frames before it. sensitivity 0..100: 100 = jumps of
     3 dB count (many cuts), 0 = only jumps of 18 dB (just the big hits). Quiet frames (45 dB under the loudest) are
     ignored, so noise and reverb tails don't get cut. Two cuts are at least min_gap_ms apart (the bigger jump wins).
+
+    The same for the middle (everything above the kick, without lifting the highs): a snare under a ringing open hat
+    hardly shows in the highs (3.5 dB), its body does (16 dB). The loudest hit of Rufus' Impeach break got no cut
+    before this (2026-12-28).
     """
     x = mono(data)
     if len(x) < 1024:
         return [0]
     hop, win = 256, 512
-    hp = np.diff(x, prepend=x[0])                        # first difference = "how fast does it change"
-    c = np.concatenate([[0.0], np.cumsum(hp.astype(np.float64) ** 2)])   # running sum: energy of any frame in O(1)
     starts = np.arange(0, len(x) - win, hop)
-    energy = c[starts + win] - c[starts]
-    db = 10 * np.log10(energy + 1e-12)
-    rise = np.zeros_like(db)
-    rise[2:] = db[2:] - np.maximum(db[1:-1], db[:-2])    # jump over the louder of the 2 frames before
+
+    def jumps(band):
+        """-> (jump in dB of every frame, is it loud enough to count)"""
+        c = np.concatenate([[0.0], np.cumsum(band.astype(np.float64) ** 2)])   # running sum: any frame's energy in O(1)
+        db = 10 * np.log10(c[starts + win] - c[starts] + 1e-12)
+        r = np.zeros_like(db)
+        r[2:] = db[2:] - np.maximum(db[1:-1], db[:-2])   # jump over the louder of the 2 frames before
+        return r, db > db.max() - 45
+    highs, loud_h = jumps(np.diff(x, prepend=x[0]))      # first difference = "how fast does it change"
+    body, loud_b = jumps(x - _box(x, int(0.003 * rate)))
+    rise = np.maximum(np.where(loud_h, highs, 0), np.where(loud_b, body, 0))
     thr = 3 + (100 - float(sensitivity)) / 100 * 15
-    loud = db > db.max() - 45
-    cand = np.flatnonzero((rise > thr) & loud)
+    cand = np.flatnonzero(rise > thr)
     gap = int(min_gap_ms / 1000 * rate)
     picked = []                                          # (frame index, rise), strongest first, keep min_gap
     for j in sorted(cand, key=lambda j: -rise[j]):
@@ -62,13 +70,90 @@ def transients(data, rate, sensitivity=50, min_gap_ms=60):
 
 def _attack_start(x, at, hop, win):
     """The frame tells roughly where the hit is (+- a frame). Find the first sample in that area that gets above
-    a quarter of the area's peak, then back 1 ms: the cut lands just before the attack, not in it."""
+    a quarter of the area's peak, then back 1 ms: the cut lands just before the attack, not in it. When what rings
+    before it is louder than that quarter (a snare under an open hat), the sound has to get above the ringing first."""
     a, b = max(0, at - hop), min(len(x), at + win)
     seg = np.abs(x[a:b])
     if not len(seg) or seg.max() <= 0:
         return at
-    first = int(np.argmax(seg > seg.max() * 0.25))
+    peak = seg.max()
+    before = np.abs(x[max(0, a - hop):a])
+    ring = float(before.max()) if len(before) else 0.0
+    level = peak * 0.25 if ring < peak * 0.25 else min(ring + (peak - ring) * 0.25, peak * 0.9)
+    first = int(np.argmax(seg > level))
     return max(0, a + first - 44)
+
+
+# ------------------------------------------------------------------ notes: bass lines, melodies
+def pitch_track(x, rate, step_ms=10):
+    """-> (times in samples, MIDI note numbers with decimals; nan = no clear pitch), one value every step_ms.
+
+    How (autocorrelation): a tone repeats itself every period. Take 60 ms, slide it along the sound and look at which
+    shift it fits itself best: that shift is the period, and rate / period the pitch. Done on every 8th sample of a
+    smoothed copy: more than enough for 35..500 Hz, and 60 times less work."""
+    dec = 8
+    y = _box(x, dec)[::dec]
+    fs = rate / dec
+    w, lo, hi = int(0.06 * fs), int(fs / 500), int(fs / 35)
+    step = step_ms / 1000 * fs
+    times, notes = [], []
+    quiet = 0.01 * (np.sqrt((y * y).mean()) + 1e-9)
+    for k in range(int(max(0, len(y) - w - hi - 1) / step)):
+        a = int(k * step)
+        times.append(a * dec)
+        seg = y[a:a + w + hi]
+        win = np.lib.stride_tricks.sliding_window_view(seg, w)[lo:]          # the 60 ms, shifted by lo, lo + 1, ...
+        ref = seg[:w]
+        fit = win @ ref / (np.sqrt((win * win).sum(axis=1) * (ref * ref).sum()) + 1e-12)     # 1 = fits exactly
+        top = fit.max()
+        if np.sqrt((ref * ref).mean()) < quiet or top < 0.85:
+            notes.append(np.nan)
+            continue
+        i = int(np.argmax(fit > 0.95 * top))                 # the FIRST good fit: 2 periods fit just as well as 1
+        while i + 1 < len(fit) and fit[i + 1] > fit[i]:
+            i += 1
+        notes.append(69 + 12 * np.log2(fs / (lo + i) / 440))
+    return np.array(times, dtype=int), np.array(notes)
+
+
+def notes(data, rate, sensitivity=50, min_gap_ms=90):
+    """Cuts at the notes of a bass line or melody: where a string gets plucked again (also the same note twice), and
+    where the pitch changes (also without a pluck: slides, legato). transients() finds nothing there: a bass note that
+    follows a ringing one hardly gets louder.
+
+    Plucks: the level of what lies above ~1.5 kHz (12 ms average): a ringing bass has little there, the finger or pick
+    has. A rise of 14 dB (sensitivity 0) .. 3 dB (100) counts. Pitch: a new note that holds for 70 ms, at least 0.7
+    semitone away; it always counts, but not next to a pluck (that is the same note, and the pluck is more exact)."""
+    x = mono(data).astype(np.float64)
+    if len(x) < rate // 5:
+        return [0]
+    hop, back = rate // 200, 6                               # 5 ms steps, compared with the 30 ms before
+    n = max(2, rate // 1600)
+    top = x - _box(_box(x, n), n)
+    env = 20 * np.log10(np.sqrt(_box(top * top, int(0.012 * rate)))[::hop] + 1e-6)
+    thr = 3 + (100 - float(sensitivity)) / 100 * 11
+    found = []                                               # (position, how sure)
+    for j in range(back, len(env) - 3):
+        peak, floor = env[j:j + 3].max(), env[j - back:j].min()
+        if peak - floor > thr and peak > env.max() - 30:
+            start = j - back + int(np.flatnonzero(env[j - back:j + 3] <= floor + 0.25 * (peak - floor))[-1])
+            found.append((start * hop, peak - floor))
+    gap = int(min_gap_ms / 1000 * rate)
+    picked = []
+    for pos, _r in sorted(found, key=lambda f: -f[1]):       # strongest first, keep the gap
+        if all(abs(pos - p) >= gap for p in picked):
+            picked.append(pos)
+    times, pitch = pitch_track(x, rate)
+    held, now = 7, None                                      # 7 steps of 10 ms
+    for k in range(len(pitch) - held + 1):
+        part = pitch[k:k + held]
+        if np.isnan(part).any() or part.max() - part.min() > 0.8:
+            continue
+        note = float(np.median(part))
+        if now is not None and abs(note - now) >= 0.7 and all(abs(times[k] - p) >= gap for p in picked):
+            picked.append(int(times[k]))
+        now = note
+    return [0] + sorted(p for p in picked if gap <= p < len(x) - gap // 2)[:MAX_SLICES - 1]
 
 
 def zero_cross(data, pos, radius=441):
@@ -91,18 +176,29 @@ def snap_all(data, starts):
     return sorted(set(out))
 
 
-def bpm_guess(frames, rate):
-    """If the sample is a loop of 1, 2, 4 or 8 bars in 4/4: the tempo between 70 and 180 BPM. -> (bpm, bars).
-
-    Two bar counts can both fit (a 6.67 s loop = 2 bars at 72 or 4 bars at 144). Breaks and loops live around
-    85-180, so a tempo in that range wins first; 70-85 only when nothing else fits."""
+def bpm_fits(frames, rate):
+    """If the sample is a loop of 1, 2, 4 or 8 bars in 4/4: every tempo between 70 and 180 BPM that fits, as
+    [(bpm, bars)]. That can be two: 3 s = 1 bar at 80 or 2 bars at 160."""
     sec = frames / rate
-    for lo in (85, 70):
-        for bars in (1, 2, 4, 8):
-            bpm = bars * 4 * 60 / sec
-            if lo <= bpm <= 180:
-                return round(bpm, 1), bars
-    return None, None
+    return [(round(bars * 240 / sec, 1), bars) for bars in (1, 2, 4, 8) if 70 <= bars * 240 / sec <= 180]
+
+
+HITS_PER_BEAT = 2.6               # a normal break: eighths plus some sixteenths
+
+
+def bpm_guess(frames, rate, hits=None):
+    """The likeliest of bpm_fits() -> (bpm, bars), or (None, None).
+
+    hits = how many hits / notes the loop has. With two tempos that fit, the one that gives the most normal number of
+    hits per beat wins: Rufus' 3 s Impeach bar has 9 hits = 2.3 per beat at 80 BPM, but only 1.1 at 160 (nobody plays a
+    break that empty). It can still be wrong (hip hop with sixteenth hats looks like drum and bass at double speed), so
+    the editor also offers the other one. Without hits: 85-180 first, where most breaks live."""
+    fits = bpm_fits(frames, rate)
+    if not fits:
+        return None, None
+    if hits and hits >= 4:
+        return min(fits, key=lambda f: abs(np.log(hits / (f[1] * 4) / HITS_PER_BEAT)))
+    return next((f for f in fits if f[0] >= 85), fits[0])
 
 
 def bpm_slices(frames, rate, bpm, per_beat=1, cap=True):

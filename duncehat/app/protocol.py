@@ -79,8 +79,11 @@ DUMP_VERSION = 19                # MIDI Screen version that knows SEQ_DUMP
 PARAM_OP, PARAM_OP_R = 0x26, 0x27
 POP_GET, POP_SET = 1, 2
 PARAM_NOT_TAKEN = 10
-PARAM_STATUS = {0: "ok", 3: "the MPC refused the request", PARAM_NOT_TAKEN: "the MPC doesn't know that setting"}
+PARAM_STATUS = {0: "ok", 3: "the MPC refused the request", 5: "the MPC is playing or recording (stop it first)", PARAM_NOT_TAKEN: "the MPC doesn't know that setting"}
 PARAMOPS_VERSION = 20            # MIDI Screen version that knows PARAM_OP
+# MIDI Screen v22: PARAM_OP also takes group 6 = SONG, ids 1 song, 3 step, 4 sequence of the step, 7 repeats (SET only
+#   while stopped, else status 5). Selecting a song makes the OS build its bar tables again (song.py).
+SONGOPS_VERSION = 22
 
 
 def enc21(v):

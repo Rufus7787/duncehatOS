@@ -72,13 +72,13 @@ for name in ("poke", "note_add", "note_del", "note_move", "seq_op", "track_op"):
     setattr(L, name, lambda *a, _n=name, _o=orig, **k: (calls["writes"].append(_n), _o(*a, **k))[1])
 
 # 1. opens on JAM, switch button, normal tabs
-assert win.stack.currentIndex() == J and J == 6, (win.stack.currentIndex(), J)
+assert win.stack.currentIndex() == J and J == 7, (win.stack.currentIndex(), J)
 assert not win.remote.isVisible(), "remote strip should be hidden on JAM"
 assert win.switch.btns[J].text() == "JAM" and win.switch.btns[J].isChecked()
-for i in range(6):                                   # the 6 normal tabs (EFFECTS = 5, 28 Dec)
+for i in range(7):                                   # the 7 normal tabs (SONG = 6, 29 Dec)
     win.set_mode(i)
     settle(0.3 if i != 1 else 0.8)
-    assert win.stack.currentIndex() == i and win.remote.isVisible() == (i in (1, 2, 3, 4, 5)), i
+    assert win.stack.currentIndex() == i and win.remote.isVisible() == (i in (1, 2, 3, 4, 5, 6)), i
 win.switch.btns[J].click()
 settle(0.2)
 assert win.stack.currentIndex() == J and not win.remote.isVisible() and jam.pads.hasFocus()

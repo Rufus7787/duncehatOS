@@ -101,6 +101,35 @@ assert K.equal(1000, 4) == [0, 250, 500, 750]
 assert K.bpm_slices(RATE * 2, RATE, 120, 1) == [0, 22050, 44100, 66150]
 assert K.bpm_guess(RATE * 2, RATE) == (120.0, 1)
 assert K.bpm_guess(int(RATE * 20 / 3), RATE) == (144.0, 4), "6.67 s = 4 bars at 144, not 2 bars at 72"
+# a snare under a ringing hat: the highs hardly jump, the body does (Impeach, 2026-12-28: the loudest hit got no cut)
+rng = np.random.default_rng(5)
+t = np.arange(RATE) / RATE
+hat = np.diff(rng.standard_normal(RATE), prepend=0) * 0.12
+snare_at = RATE // 2
+masked = hat.copy()
+masked[snare_at:snare_at + 6000] += np.sin(2 * np.pi * 330 * t[:6000]) * 1.6 * np.exp(-t[:6000] * 25)
+masked = masked.astype(np.float32)[:, None]
+found = K.transients(masked, RATE, 50)
+assert len(found) == 2 and abs(found[1] - snare_at) < 0.012 * RATE, [f / RATE for f in found]
+# notes: a ringing bass, F F C plucked, then G without a pluck; Hits has nothing to go on
+TWO_PI = 2 * np.pi
+plucks = [0, 0.5, 1.0]
+tt = np.arange(RATE * 2) / RATE
+freq = np.where(tt < 1.0, 87.3, np.where(tt < 1.5, 65.4, 98.0))        # F2, F2 again at 0.5, C2 at 1.0, G2 at 1.5
+bass = 0.3 * np.sin(TWO_PI * np.cumsum(freq) / RATE) + 0.08 * np.sin(2 * TWO_PI * np.cumsum(freq) / RATE)
+for at in plucks:
+    k = int(at * RATE)
+    bass[k:k + 900] += rng.standard_normal(900) * 0.02 * np.exp(-np.arange(900) / 250)
+bass = (bass + rng.standard_normal(len(bass)) * 1e-4).astype(np.float32)[:, None]
+nt = K.notes(bass, RATE, 50)
+assert len(nt) == 4 and all(abs(a - b * RATE) < 0.03 * RATE for a, b in zip(nt, (0, 0.5, 1.0, 1.5))), \
+    [n / RATE for n in nt]
+assert len(K.notes(np.zeros((RATE, 1), np.float32), RATE)) == 1 and K.notes(bass[:500], RATE) == [0]     # silence, a blip
+# 3 s = 1 bar at 80 or 2 at 160: the number of hits decides
+assert K.bpm_fits(RATE * 3, RATE) == [(80.0, 1), (160.0, 2)]
+assert K.bpm_guess(RATE * 3, RATE, 9) == (80.0, 1) and K.bpm_guess(RATE * 3, RATE, 22) == (160.0, 2)
+assert K.bpm_guess(RATE * 3, RATE) == (160.0, 2) and K.bpm_guess(int(RATE * 20 / 3), RATE, 40) == (144.0, 4)
+print("ok  2b. snare under a ringing hat found; Notes: plucks (same note twice) + a slide; 80 or 160 BPM by the hits")
 # snap to hits: a "drummer" who plays 8ths at 120 BPM, each hit 5-25 ms late; grid cuts must move onto the hits
 rng = np.random.default_rng(2)
 late = np.zeros(RATE * 2, np.float32)
@@ -213,6 +242,34 @@ assert page.m_beat.isChecked()
 wait(lambda: len(wv.starts) == 5, "auto chop on the 150 BPM grid")     # 2 s break at 150 BPM: 5 beats
 page.m_hits.click()
 wait(lambda: len(wv.starts) == 8, "auto chop back to the 8 hits")
+# Notes mode on the page, the slider stays with it; "or 160" next to the BPM box
+said = []
+page.message.connect(said.append)
+keep = page.data, page.src_name
+real_hits, K.transients = K.transients, lambda *a: [0]                # (a real ringing bass: Hits finds nothing)
+page.set_sample(np.concatenate([bass, bass[:RATE]]), "bassline")
+assert len(wv.starts) == 1 and "Notes" in said[-1], (wv.starts, said)
+K.transients = real_hits
+page.m_notes.click()
+wait(lambda: len(wv.starts) >= 5, "auto chop into notes")
+page.sens.setValue(45)
+app.processEvents()
+assert page.m_notes.isChecked()
+first = page.bpm.value()
+assert page._bpm_fits == [(80.0, 1), (160.0, 2)] and not page.bpm_alt.isHidden(), (page._bpm_fits, first)
+other = 240.0 - first
+assert page.bpm_alt.text() == f"or {other:g}", page.bpm_alt.text()
+page.bpm_alt.click()
+assert page.bpm.value() == other and page.m_beat.isChecked() and page.bpm_alt.text() == f"or {first:g}"
+page.bpm.setValue(123)
+assert page.bpm_alt.isHidden()
+page.m_hits.setChecked(True)
+page.sens.setValue(50)
+page.set_sample(*keep)
+wait(lambda: len(wv.starts) == 8, "back to the break")
+settled = time.time() + 0.4
+while time.time() < settled:
+    app.processEvents()
 # stereo view: the test break is stereo, so the box is on; two lanes (L, R), one for a mono sample
 assert page.stereo_cb.isEnabled() and len(wv.lanes()) == 1
 page.stereo_cb.setChecked(True)

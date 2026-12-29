@@ -1437,7 +1437,7 @@ print("ok  probe guard: one DATA step changed nothing -> stepped back, stopped, 
 page.sel.step = "lcd"
 pick_seq(3, 2)
 page.sel.step = None
-assert mpc.seq_num == 1 and "Busy selecting a track" in msgs[-1], msgs
+assert mpc.seq_num == 1 and any("Busy selecting a track" in m for m in msgs), msgs    # (a re-read's line can land after it)
 print("ok  track select busy: sequence click refused (one DATA wheel job at a time)")
 
 # ---- 58-64. MIDI Screen v14: new / copy / delete from the sequences list (right-click), virtual MPC = the OS's rules

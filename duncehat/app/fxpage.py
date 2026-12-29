@@ -12,10 +12,11 @@ made on the MPC show up by themselves). Changing anything needs LIVE EDIT on and
 Pads go to FX1 / FX2 with their Eff send: that's in the pad panel (SAMPLE + PROG and the PADS strip in SEQ + TRACK).
 """
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import (QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSpinBox,
+from PySide6.QtWidgets import (QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
                                QVBoxLayout, QWidget)
 
 import fx
+from spin import SpinBox
 from theme import C
 
 READ_MS = 2000
@@ -122,7 +123,7 @@ class FxPage(QWidget):
         return c
 
     def _number(self, p):
-        c = QSpinBox()
+        c = SpinBox()
         c.setRange(p.lo, p.hi)
         c.setSuffix(p.suffix)
         c.setKeyboardTracking(False)                  # typing: written on Enter, not per digit
@@ -192,7 +193,9 @@ class FxPage(QWidget):
             locked = bool(p.sync and F.known() and F.value(p.sync))
             c.setEnabled(bool(can and not locked))
             c.setToolTip(f"{p.label} is in beats while Seq sync is ON: set it on the MPC" if locked
-                         else ("" if can else (why or "not read yet")))
+                         else (("-50 = left, 0 = centre, 50 = right" if key.endswith("pan") else
+                                "" if p.labels else f"{p.lo} … {p.hi}{p.suffix}") if can
+                               else (why or "not read yet")))
         if not L.connected:
             self.state.setText("not connected")
         elif not F.known():

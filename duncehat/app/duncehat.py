@@ -22,11 +22,12 @@ Modes (Ctrl+1 … Ctrl+5, or the switch at the top):
   SYNTH        knobs + keyboard for the Mono Synth add-on that runs on the MPC (synth.py; needs MONOSYN.WAV loaded)
   HISTORY      every MPC action and every edit, full size (click an edit to jump back to it; Ctrl+Z / Ctrl+Y in
                every tab undo / redo the app's changes on the MPC too: model.LiveAction)
-  SAMPLE + PROG  open a WAV, chop it (hits / equal / beat grid), slices on pads, bounce a program + its samples
+  SAMPLE + PROG  open a WAV, chop it (hits / notes / equal / beat grid), slices on pads, bounce a program + its samples
                to the MPC's card over USB (sampleedit.py, chop.py, wavio.py, pgmfile.py)
   EFFECTS      the MPC's EFFECT mode live: effect set, FX1 / FX2 type + settings, master compressor + EQ
                (fxpage.py, fx.py; changes need MIDI Screen v20). Pad sends are in the pad panel.
-  DAW          (--daw only, Ctrl+7) app-only patterns: grid editor, MIDI import/export, project files.
+  SONG         the MPC's SONG mode live: the 20 songs, their steps + repeats, play a song
+  DAW          (--daw only, Ctrl+8) app-only patterns: grid editor, MIDI import/export, project files.
                Parked on 2026-12-12 so it doesn't get in the way; comes back later as "DAW mode"
                (build in the app, bounce to the MPC over USB).
 """
@@ -56,12 +57,16 @@ from seqtrack import SeqTrackPage
 from synth import SynthPage
 from sampleedit import SamplePage
 from usb import UsbController, UsbButton
+from card import CardLink                         # LOAD / SAVE: works the MPC's own pages
+from cardwin import CardWindow
 import skins                                      # extra looks + workflows; Original = no change
 import settings as ST                             # every setting in one place (settings.json); options.py = the window
 from options import OptionsWindow
 import unitsettings                               # the MPC's own global settings (Options > MPC unit)
 import fx                                         # EFFECT mode: effect set, FX1, FX2, master (EFFECTS tab)
 from fxpage import FxPage
+from song import SongLink                         # SONG mode: 20 songs of steps (SONG tab)
+from songpage import SongPage
 
 APP = "duncehatOS"
 
@@ -227,8 +232,8 @@ class TopRemote(QWidget):
                                lambda k=k, n=name: (self.link.select_mode(k), self.link.sent.emit(f"MODE + PAD {k + 1} ({n})")))
             b.setMenu(menu)
         elif isinstance(key, int):                       # DATA -1 / +1, repeats while held
-            b.clicked.connect(lambda _=False, d=key: (self.link.wheel(d), self.link.sent.emit(f"DATA {d:+d}")))
-            b.setAutoRepeat(True)
+            b.clicked.connect(lambda _=False, d=key: (self.link.wheel_steps(d), self.link.sent.emit(f"DATA {d:+d}")))
+            b.setAutoRepeat(True)            # (wheel_steps: every click its own step, see there)
         else:
             b.clicked.connect(lambda _=False, k=key: self.link.tap(k))
         if key == "REC_PLAY":
@@ -255,6 +260,11 @@ class MainWindow(QMainWindow):
         self.fxl = fx.FxLink(self.link)                 # EFFECT mode, read live, written with MIDI Screen v20
         self.fxl.message.connect(lambda t: self.say(t))
         self.fxl.logged.connect(lambda t: self.project.history.log(t, "mpc"))
+        self.songs = SongLink(self.link)                # SONG mode, read live; writes = guarded POKEs (v22 for the
+        self.songs.message.connect(lambda t: self.say(t))                               # MPC's current song)
+        self.songs.logged.connect(lambda t: self.project.history.log(t, "mpc"))
+        self.songs.journaled.connect(lambda entry: self.project.history.push(
+            LiveAction(entry, self.songs.undo_run), already_done=True))
         self.extra_pages = {}             # pages a skin added: stack index -> focus / message / remote (skins/)
 
         # --- top bar
@@ -266,7 +276,7 @@ class MainWindow(QMainWindow):
         brand.setStyleSheet("font-size: 17px; font-weight: 900; font-style: italic; letter-spacing: 1px;")
         tl.addWidget(brand)
         tl.addSpacing(18)
-        self.switch = ModeSwitch(self.set_mode, ("MPC MODE", "SEQ + TRACK", "SYNTH", "HISTORY", "SAMPLE + PROG", "EFFECTS") + (("DAW",) if daw else ()))
+        self.switch = ModeSwitch(self.set_mode, ("MPC MODE", "SEQ + TRACK", "SYNTH", "HISTORY", "SAMPLE + PROG", "EFFECTS", "SONG") + (("DAW",) if daw else ()))
         tl.addWidget(self.switch)
         tl.addSpacing(12)
         # LIVE EDIT: the master switch (not a tab): may the app change the MPC's memory? One switch for every
@@ -290,6 +300,12 @@ class MainWindow(QMainWindow):
         self.file_btn.setVisible(daw)              # project files only hold DAW patterns
         self.usb = UsbController(self.link, self)  # card over USB without a cable pull (usb.py, MIDI Screen v16)
         self.usb_btn = UsbButton(self.usb)
+        self.card = CardLink(self.link, self.usb)  # LOAD / SAVE from the app (card.py), its window: cardwin.py
+        self.card_btn = QPushButton("LOAD / SAVE")
+        self.card_btn.setObjectName("cardBtn")
+        self.card_btn.setFocusPolicy(Qt.NoFocus)
+        self.card_btn.setToolTip("The MPC's card: load programs, samples and sequences, save everything (Ctrl+L)")
+        tl.addWidget(self.card_btn)
         tl.addWidget(self.usb_btn)
         self.port_btn = QToolButton()
         self.port_btn.setText("MIDI")
@@ -354,6 +370,11 @@ class MainWindow(QMainWindow):
         # --- EFFECTS page: the MPC's EFFECT mode live (fxpage.py, fx.py)
         self.fxpage = FxPage(self.link, self.fxl)
         self.stack.addWidget(self.fxpage)
+
+        # --- SONG page: the MPC's SONG mode live (songpage.py, song.py); it shares SEQ + TRACK's sequence list
+        self.songpage = SongPage(self.link, self.songs, self.seqpage.seqs.lst)
+        self.seqpage.live_changed.connect(lambda _on: self.songpage._enable())
+        self.stack.addWidget(self.songpage)
 
         # --- DAW page (parked: only with --daw)
         self.gridpage = None
@@ -441,10 +462,19 @@ class MainWindow(QMainWindow):
         self.usb.say.connect(self.say)
         self.usb.logged.connect(lambda text: self.project.history.log(text, "mpc"))
         self.samplepage.logged.connect(lambda text: self.project.history.log(text, "mpc"))
+        self.cardwin = CardWindow(self, self.card)
+        self.card_btn.clicked.connect(self.cardwin.open)
+        self.card.progress.connect(self.say)
+        self.card.finished.connect(lambda _ok, text: self.say(text))
+        self.card.logged.connect(lambda text: self.project.history.log(text, "mpc"))
+        self.card.loaded.connect(self._card_loaded)
+        self.samplepage.load_program = lambda name: self.card.load_file(0, [name], name, "PGM")   # after a BOUNCE
+        for sig in (self.seqpage.journaled, self.songs.journaled, self.fxl.logged, self.card.loaded):
+            sig.connect(lambda *_: self.cardwin.changed())
 
         keys = [("Ctrl+1", lambda: self.set_mode(0)), ("Ctrl+2", lambda: self.set_mode(1)),
                 ("Ctrl+3", lambda: self.set_mode(2)), ("Ctrl+4", lambda: self.set_mode(3)), ("Ctrl+5", lambda: self.set_mode(4)),
-                ("Ctrl+6", lambda: self.set_mode(5)), ("F11", self._fullscreen)]
+                ("Ctrl+6", lambda: self.set_mode(5)), ("Ctrl+7", lambda: self.set_mode(6)), ("Ctrl+L", self.cardwin.open), ("F11", self._fullscreen)]
         # undo / redo in every tab. A focused text box keeps its own Ctrl+Z while you type in it: it asks for the key
         # first (Qt's ShortcutOverride); should one not, _undo / _redo pass the key on to it
         keys += [("Ctrl+Z", self._undo), ("Ctrl+Y", self._redo), ("Ctrl+Shift+Z", self._redo)]
@@ -453,7 +483,7 @@ class MainWindow(QMainWindow):
         self._spin_keys = _SpinUndoKeys(self)              # BPM / bars / swing box: Ctrl+Z = MPC undo once it's set
         QApplication.instance().installEventFilter(self._spin_keys)
         if daw:
-            keys += [("Ctrl+7", lambda: self.set_mode(6))]
+            keys += [("Ctrl+8", lambda: self.set_mode(7))]
             QShortcut(QKeySequence("Space"), self.gridpage, activated=self.gridpage.toggle_play,
                       context=Qt.WidgetWithChildrenShortcut)
         for seq, fn in keys:
@@ -585,7 +615,7 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentIndex(i)
         self.switch.set(i)
         extra = self.extra_pages.get(i)                  # a page a skin added (skins.add_page), else None
-        self.remote.setVisible(extra["remote"] if extra else i in (1, 2, 3, 4, 5))   # MPC MODE has the whole panel
+        self.remote.setVisible(extra["remote"] if extra else i in (1, 2, 3, 4, 5, 6))   # MPC MODE has the whole panel
         self.stickers_act.setEnabled(i == 0)          # the stickers belong to MPC MODE's panel
         self.stickers_act.setText(self.STICKERS + ("" if i == 0 else "  ·  only in MPC MODE"))
         if extra:
@@ -593,7 +623,7 @@ class MainWindow(QMainWindow):
             self.say(extra["message"])
             return
         (self.panel, self.seqpage.grid, self.synthpage, self.history.list, self.samplepage.wave, self.fxpage.set_box,
-         self.gridpage.grid if self.gridpage else None)[i].setFocus()
+         self.songpage.steps, self.gridpage.grid if self.gridpage else None)[i].setFocus()
         self.say(("MPC MODE · click anything · press H for keyboard stickers",
                   "SEQ + TRACK · the MPC's sequence, live · click a track to highlight it, a note to see what it is"
                   + ("" if self.link.allow_writes else " · read-only"),
@@ -602,6 +632,8 @@ class MainWindow(QMainWindow):
                   "SAMPLE + PROG · open a WAV, chop it, the slices go on pads · BOUNCE TO MPC = program + samples "
                   "on the card",
                   "EFFECTS · the MPC's EFFECT mode, live · effect set, FX1, FX2, master comp + EQ"
+                  + ("" if self.link.allow_writes else " · read-only"),
+                  "SONG · the MPC's songs, live · double-click a sequence to add it as a step"
                   + ("" if self.link.allow_writes else " · read-only"),
                   "DAW (parked) · grid: click to add, drag to move, right-click to delete, Ctrl+wheel to zoom")[i])
 
@@ -619,6 +651,18 @@ class MainWindow(QMainWindow):
     def _midi_in_off(self):
         self.midi_in_l.setStyleSheet(f"color: {C['text_dim']};")
 
+    def _card_loaded(self, kind, _name):
+        """Something new in the MPC's memory (LOAD / SAVE window, BOUNCE): show it without 'Read again'."""
+        if kind == 0:
+            QTimer.singleShot(300, self.samplepage.programs_changed)
+            QTimer.singleShot(300, lambda: self.seqpage.maps.rescan())
+        elif kind == 1:
+            QTimer.singleShot(300, self.samplepage.programs.smap.walk)
+            for panel in (self.seqpage.pads, self.samplepage.programs.panel):      # it may be on a pad now
+                QTimer.singleShot(300, panel.live.names_again)
+        else:
+            QTimer.singleShot(300, self.seqpage.seqs.refresh)
+
     # ---- "Clear memory" guard (see link.wipe_warning)
     REBOOT_ADDON = "To bring it back, on the MPC: LOAD → Sample → MIDISCR.WAV (card root) → DO IT, no pad."
 
@@ -626,7 +670,14 @@ class MainWindow(QMainWindow):
         """One banner, two cases. The MPC stopped answering beats the warning: a wiped MIDI Screen leaves the LCD
         mirror frozen on the last screen it sent, which may well be the warning screen itself."""
         L = self.link
-        if L.lost:
+        calm = L.lost and (L.on_save_page or bool(L.card_busy))
+        self.wipe_banner.setStyleSheet(f"background: {C['chrome'] if calm else C['danger']}; "
+                                       f"color: {C['accent'] if calm else 'white'}; font-weight: bold; padding: 6px 12px;")
+        if calm:
+            text = (f"The MPC is {L.card_busy or 'saving to the card'}, hang on. It can't answer the app while it writes (a big save takes "
+                    "a few minutes); this line goes away by itself. MPC back on its normal screen and still this line? "
+                    "Then check the cable.")
+        elif L.lost:
             if time.time() - L.wipe_seen_at < 120:
                 text = "⚠ The MPC stopped answering after a Clear memory screen: MIDI Screen was probably wiped. "
             else:
@@ -794,6 +845,8 @@ class MainWindow(QMainWindow):
             "pad name = its piano roll (the keys play the pad at that pitch; Esc = back).",
             "• PADS (under the grid): sound settings of the MPC's current program, per pad and layer L1–L4 "
             "(changes need LIVE EDIT).",
+            "• LOAD / SAVE (top right, Ctrl+L): the card's folders as a list. Double-click = open / load. SAVE EVERYTHING = "
+            "the MPC's Autoload folder.",
             "• Card → PC / Card → MPC (top right): the MPC's card as a drive in Windows and back, without pulling "
             "the cable (MIDI Screen v16).",
             "",
@@ -806,10 +859,10 @@ class MainWindow(QMainWindow):
             "• Every MPC action and every edit. Click a change (✎) = back to right after it; ⚠ = only half undone.",
             "",
             "SAMPLE + PROG",
-            "• Open / drop a WAV, Chop (Hits, Equal, Beat grid); drag a cut = move, double-click = add, right-click = "
+            "• Open / drop a WAV, Chop (Hits = drums, Notes = bass / melody, Equal, Beat grid); drag a cut = move, double-click = add, right-click = "
             "remove. Slices go on the pads (Z X C … play them on the PC).",
-            "• BOUNCE TO MPC: the WAVs + a .PGM to the card (and Documents/duncehatOS/bounces). On the MPC: LOAD → "
-            "Program → the folder → the .PGM → DO IT.",
+            "• BOUNCE TO MPC: the WAVs + a .PGM to the card (and Documents/duncehatOS/bounces), then the program is "
+            "loaded by itself.",
             "",
             "EFFECTS",
             "• The MPC's EFFECT mode: Effect set 1–20, FX1 / FX2 type and its settings, master compressor + EQ. "
@@ -817,9 +870,14 @@ class MainWindow(QMainWindow):
             "• Which pads are heard through FX1 / FX2: Eff send + Eff send level in the pad panel. Rates in beats "
             "(Seq sync ON) are set on the MPC.",
             "",
+            "SONG",
+            "• The MPC's 20 songs. A song = steps, each a sequence + repeats (0 = STOP, -1 = HOLD). Double-click a "
+            "sequence = add it at the end. Changes: LIVE EDIT on, MPC stopped; each one is an undo step.",
+            "• Play song = the MPC's own SONG page, from the first step. Keep songs with SAVE ALL SEQS & SONGS.",
+            "",
             "DAW: parked (start with --daw to see it).",
             "",
-            "Ctrl+1 … Ctrl+6 switch modes (Ctrl+7 = DAW with --daw) · F11 full screen"))
+            "Ctrl+1 … Ctrl+7 switch modes (Ctrl+8 = DAW with --daw) · F11 full screen"))
 
     def closeEvent(self, e):
         if self.gridpage:
@@ -893,7 +951,7 @@ def bind_settings(win):
                         (sa.hit_snap_cb, "sample.snap_hits"), (sa.snap_cb, "sample.snap_zero"),
                         (sa.fade, "sample.fade_ms"), (sa.norm_cb, "sample.normalize"),
                         (sa.play_mode, "sample.play_mode"), (sa.stereo_cb, "sample.stereo"),
-                        (pr.stereo_cb, "sample.stereo"), (pr.whole_cb, "programs.whole_break")):
+                        (sa.after_cb, "sample.load_after"), (pr.stereo_cb, "sample.stereo"), (pr.whole_cb, "programs.whole_break")):
         ST.bind(widget, key)
 
 

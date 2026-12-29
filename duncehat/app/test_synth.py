@@ -204,7 +204,7 @@ S.bits |= SY.ST_OVERLOAD
 assert "too much work" in S.headline()[1]
 print("6 ok  not loaded, original WAV, power cycle, channel OFF, Master FX, overload")
 
-assert [b.text() for b in win.switch.btns] == ["MPC MODE", "SEQ + TRACK", "SYNTH", "HISTORY", "SAMPLE + PROG", "EFFECTS"]
+assert [b.text() for b in win.switch.btns] == ["MPC MODE", "SEQ + TRACK", "SYNTH", "HISTORY", "SAMPLE + PROG", "EFFECTS", "SONG"]
 for i, w in enumerate((None, win.seqpage, win.synthpage)):
     win.set_mode(i)
     assert w is None or win.stack.currentWidget() is w

@@ -12,12 +12,13 @@ label, one line of help, "also on: <page>" when the page has its own switch for 
 import sys
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QHBoxLayout, QLabel, QLineEdit,
-                               QListWidget, QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit,
+                               QListWidget, QPushButton, QScrollArea, QVBoxLayout, QWidget)
 
 import settings as ST
 import skins
 import unitsettings as U
+from spin import DoubleSpinBox, SpinBox
 from theme import C
 
 
@@ -126,11 +127,11 @@ class OptionsWindow(QDialog):
         elif isinstance(s.default, bool):
             c = QCheckBox()
         elif isinstance(s.default, float):
-            c = QDoubleSpinBox()
+            c = DoubleSpinBox()
             c.setDecimals(1)
             c.setRange(s.lo, s.hi)
         else:
-            c = QSpinBox()
+            c = SpinBox()
             c.setRange(s.lo, s.hi)
         c.setObjectName("opt:" + s.key)       # the MCP / tests find a row's control by its key
         return ST.bind(c, s.key)
@@ -192,7 +193,7 @@ class OptionsWindow(QDialog):
             c.addItems(f.labels)
             c.activated.connect(lambda i, k=f.key: self.unit.write(k, i))     # activated = picked by you
         else:
-            c = QDoubleSpinBox() if f.scale != 1 else QSpinBox()
+            c = DoubleSpinBox() if f.scale != 1 else SpinBox()
             if f.scale != 1:
                 c.setDecimals(2)
                 c.setSingleStep(f.scale * 10)
@@ -215,7 +216,7 @@ class OptionsWindow(QDialog):
         self.pad_pick = QComboBox()
         self.pad_pick.addItems([f"PAD{i + 1}" for i in range(12)])
         self.pad_pick.currentIndexChanged.connect(lambda _i: self._unit_sync())
-        self.pad_sens = QSpinBox()
+        self.pad_sens = SpinBox()
         self.pad_sens.setRange(1, 16)
         self.pad_sens.setKeyboardTracking(False)
         self.pad_sens.setObjectName("unit:pad_sens")

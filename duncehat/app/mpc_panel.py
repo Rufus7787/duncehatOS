@@ -939,7 +939,7 @@ class MpcPanel(QWidget):
 
     def _turn(self, steps):
         self.wheel_angle = (self.wheel_angle + steps * 18) % 360
-        self.link.wheel(steps)
+        self.link.wheel_steps(steps)              # (single steps: fast clicks added up in one message got lost)
         self.status_msg.emit(f"DATA {'+' if steps > 0 else ''}{steps}")
         self.update()
 

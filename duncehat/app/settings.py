@@ -111,6 +111,8 @@ add("sample.normalize", False, "Samples", "Normalize each slice",
     "Each slice as loud as it can go.", where="SAMPLE + PROG")
 add("sample.play_mode", 0, "Samples", "Play mode of new programs",
     "How the pads of a bounced program play.", choices=[(0, "One shot"), (1, "Note on")], where="SAMPLE + PROG")
+add("sample.load_after", True, "Samples", "Load after a bounce",
+    "BOUNCE TO MPC also loads the program into the MPC's memory.", where="SAMPLE + PROG")
 add("sample.stereo", False, "Samples", "Stereo view",
     "Left and right channel in their own lanes (stereo samples only).", where="SAMPLE + PROG (both views)")
 add("programs.whole_break", True, "Samples", "Show the whole break",

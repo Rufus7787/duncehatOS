@@ -3,7 +3,7 @@ skins/padjam.py - "Pad Jam": the MPC500's own hardware look, and a JAM page for 
 
 Look      charcoal body, big grey rubber pads, brick-red REC / OVERDUB caps, yellow function print, green numbers.
           Warm app chrome and a slightly bigger font everywhere.
-Workflow  "pads first": the app opens on JAM (the last button on the mode switch, Ctrl+7).
+Workflow  "pads first": the app opens on JAM (the last button on the mode switch, Ctrl+8).
     left   the 12 pads in the MPC500's layout (taken from mpc_panel.py) + FULL LEVEL + PAD BANK A-D.
            Click = hit (higher on the pad = harder), release = pad up. Keys 1 2 3 / Q W E / A S D / Z X C like
            MPC MODE (Shift = 127). Right-click a pad = pick it without playing it.

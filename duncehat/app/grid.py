@@ -431,6 +431,10 @@ class GridView(QWidget):
         self._sync_bars()
         self.update()
 
+    def pad_name(self, pad):
+        """The sample name shown at a pad row. (SEQ + TRACK looks at the track's own program: LiveGrid.)"""
+        return self.link.pad_names[pad]
+
     def visible_notes(self):
         notes = self._shown_notes()
         if not self.fold or self.roll is not None:      # Fold off, or the piano roll (never folded)
@@ -664,7 +668,7 @@ class GridView(QWidget):
             p.setPen(QColor(BANK_COLS[band]) if band == bank_now else QColor(C["text_dim"]))
             p.setFont(ui_font(11, True))
             p.drawText(QRectF(9, y, 36, self.row_h), Qt.AlignVCenter | Qt.AlignLeft, pad_label(pad))
-            name = self.link.pad_names[pad] if self.show_names else ""
+            name = self.pad_name(pad) if self.show_names else ""
             p.setPen(QColor(C["text"]) if name else QColor("#4a4a50"))
             p.setFont(ui_font(11))
             has_arrow = pad in self.unfolded or pad in tuned
@@ -787,7 +791,7 @@ class GridView(QWidget):
         rows = self._layout()["rows"][self.roll]
         h = self.row_h
         x0 = HEADER_W - 1 - KEY_W                         # keys on the right, against the grid; labels on their left
-        name = self.link.pad_names[self.roll] if self.show_names else ""
+        name = self.pad_name(self.roll) if self.show_names else ""
         for k, t in enumerate(rows):
             y = self.y_of_tune(self.roll, t)
             if y + h < RULER_H or y > g.bottom():
@@ -832,7 +836,7 @@ class GridView(QWidget):
                 self.link.play_pad_note(pad, self.default_vel, True)
                 self.flash[pad] = time.perf_counter()
                 self.drag = {"mode": "audition", "pad": pad}
-                self.message.emit(f"{pad_label(pad)} {self.link.pad_names[pad]}  (note {self.link.note_map[pad]})")
+                self.message.emit(f"{pad_label(pad)} {self.pad_name(pad)}  (note {self.link.note_map[pad]})")
             return
         if self.vel_rect().contains(pos):
             self.drag = {"mode": "vel", "before": {n.id: n.copy() for n in self.pat.notes.values()}}

@@ -126,7 +126,8 @@ class DebugServer(QObject):
 
     def _gone(self, sock):
         self._bufs.pop(sock, None)                          # answers still coming for it are dropped (_send)
-        sock.deleteLater()
+        if _alive(sock):                                    # (closing the app: Qt deleted it already)
+            sock.deleteLater()
 
     def _read(self, sock):
         """Only collect the bytes here; the lines are handled from a zero timer (see the top of this file: Qt doesn't
@@ -524,6 +525,8 @@ class DebugServer(QObject):
             "title": win.windowTitle(), "mode": win.stack.currentIndex(), "status": win.status.text(),
             "demo": link.demo, "connected": link.connected, "live_writes": link.allow_writes,
             "lcd": win.mirror.state.text() if hasattr(win, "mirror") else None,
+            "cursor": win.mirror.state.cursor if hasattr(win, "mirror") else None,
+            "card": link.card_busy or ("busy" if link.card_job else None),
             "playing": link.playing, "rec": link.rec, "overdub": link.overdub,
             "mpc_seq": link.mpc_seq, "mpc_track": link.mpc_track, "bank": link.bank,
             "program": link.program, "version": link.version,

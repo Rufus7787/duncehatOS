@@ -28,8 +28,8 @@ import time
 import numpy as np
 from PySide6.QtCore import Qt, QObject, QTimer, Signal, QByteArray, QBuffer, QIODevice, QStandardPaths, QPointF, QLineF
 from PySide6.QtGui import QPainter, QColor, QPen, QKeySequence, QShortcut, QPolygonF
-from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton, QSpinBox,
-                               QDoubleSpinBox, QSlider, QRadioButton, QButtonGroup, QCheckBox, QLineEdit, QComboBox,
+from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
+                               QSlider, QRadioButton, QButtonGroup, QCheckBox, QLineEdit, QComboBox,
                                QFileDialog, QMessageBox, QFrame, QStackedWidget, QListWidget, QListWidgetItem, QApplication)
 
 import chop as K
@@ -37,6 +37,7 @@ import pgmfile as G
 import wavio as W
 import programs as PR
 from seqtrack import ProgMaps
+from spin import DoubleSpinBox, SpinBox
 from theme import C, qc
 
 from padviews import BANK_COLS, PAD_ROWS, PAD_KEYS, PadGrid      # noqa: F401 (moved there, 28 Dec: the PROGRAMS view uses them too)
@@ -546,27 +547,33 @@ class SamplePage(QWidget):
         r2.addWidget(self._title("CHOP"))
         self.mode = QButtonGroup(self)
         self.m_hits = QRadioButton("Hits")
-        self.m_hits.setToolTip("Cut at every hit (transients). Sensitivity: right = more cuts")
+        self.m_hits.setToolTip("Drums: cut at every hit (transients). Slider: right = more cuts")
+        self.m_notes = QRadioButton("Notes")
+        self.m_notes.setToolTip("Bass lines and melodies: cut at every note, where the string is plucked again or the\n"
+                                "pitch changes. Slider: right = more cuts (soft plucks, finger noise)")
         self.m_equal = QRadioButton("Equal")
         self.m_equal.setToolTip("Slices of the same length")
         self.m_beat = QRadioButton("Beat grid")
         self.m_beat.setToolTip("Cut on the beats of a tempo (the loop's BPM is guessed when you open it)")
-        for k, b in enumerate((self.m_hits, self.m_equal, self.m_beat)):
+        for k, b in enumerate((self.m_hits, self.m_equal, self.m_beat, self.m_notes)):      # (ids: see do_chop)
             self.mode.addButton(b, k)
         self.m_hits.setChecked(True)
         self.sens = QSlider(Qt.Horizontal)
         self.sens.setRange(0, 100)
         self.sens.setValue(50)
         self.sens.setFixedWidth(120)
-        self.n_slices = QSpinBox()
+        self.sens.setToolTip("How easily Hits / Notes cuts: right = more cuts")
+        self.n_slices = SpinBox()
         self.n_slices.setRange(1, K.MAX_SLICES)
         self.n_slices.setValue(8)
         self.n_slices.setSuffix(" slices")
-        self.bpm = QDoubleSpinBox()
+        self.bpm = DoubleSpinBox()
         self.bpm.setRange(30, 300)
         self.bpm.setDecimals(1)
         self.bpm.setValue(90)
         self.bpm.setSuffix(" BPM")
+        self.bpm_alt = QPushButton("")                  # the other tempo that fits (80 / 160): one click
+        self.bpm_alt.setVisible(False)
         self.per_beat = QComboBox()
         self.per_beat.addItems(["1/4", "1/8", "1/16"])
         self.hit_snap_cb = QCheckBox("Snap to hits")
@@ -582,8 +589,8 @@ class SamplePage(QWidget):
         self.snap_cb.setToolTip("Cuts land where the wave crosses zero: no clicks. Hold Alt while dragging = no snap")
         self.count_l = QLabel("")
         self.count_l.setStyleSheet(f"color: {C['accent']}; font-weight: bold;")
-        for wdg in (self.m_hits, self.sens, self._gap(), self.m_equal, self.n_slices, self._gap(), self.m_beat,
-                    self.bpm, self.per_beat, self.hit_snap_cb, self._gap(), self.chop_btn, self.clear_btn, self._gap(), self.snap_cb):
+        for wdg in (self.m_hits, self.m_notes, self.sens, self._gap(), self.m_equal, self.n_slices, self._gap(), self.m_beat,
+                    self.bpm, self.bpm_alt, self.per_beat, self.hit_snap_cb, self._gap(), self.chop_btn, self.clear_btn, self._gap(), self.snap_cb):
             r2.addWidget(wdg)
         r2.addStretch(1)
         r2.addWidget(self.count_l)
@@ -626,7 +633,7 @@ class SamplePage(QWidget):
         self.first_bank.addItems([f"Bank {b}  (pad {b}01 →)" for b in "ABCD"])
         self.play_mode = QComboBox()
         self.play_mode.addItems(["One shot", "Note on"])
-        self.fade = QDoubleSpinBox()
+        self.fade = DoubleSpinBox()
         self.fade.setRange(0, 50)
         self.fade.setValue(3)
         self.fade.setSuffix(" ms")
@@ -647,16 +654,20 @@ class SamplePage(QWidget):
         self.bounce_btn.setToolTip("Slices + program to the MPC's card: Card → PC, write the folder, Card → MPC.\n"
                                    "Also saved in Documents/duncehatOS/bounces. Then on the MPC: LOAD → Program → "
                                    "open the folder → the .PGM → DO IT")
+        self.after_cb = QCheckBox("then LOAD it on the MPC")
+        self.after_cb.setChecked(True)
+        self.after_cb.setToolTip("After the bounce the app loads the program into the MPC's memory by itself")
         self.save_btn = QPushButton("Save to folder…")
         self.save_btn.setToolTip("The same files into a folder of your choice (no MPC needed)")
         prog.addWidget(self.bounce_btn, len(rows) + 1, 0, 1, 2)
-        prog.addWidget(self.save_btn, len(rows) + 2, 0, 1, 2)
+        prog.addWidget(self.after_cb, len(rows) + 2, 0, 1, 2)
+        prog.addWidget(self.save_btn, len(rows) + 3, 0, 1, 2)
         self.info = QLabel("")
         self.info.setWordWrap(True)
         self.info.setMinimumWidth(340)
         self.info.setStyleSheet(f"color: {C['text_dim']};")
-        prog.addWidget(self.info, len(rows) + 3, 0, 1, 2)
-        prog.setRowStretch(len(rows) + 4, 1)
+        prog.addWidget(self.info, len(rows) + 4, 0, 1, 2)
+        prog.setRowStretch(len(rows) + 5, 1)
         bot.addLayout(prog)
         bot.addStretch(1)
 
@@ -718,6 +729,7 @@ class SamplePage(QWidget):
         self.livepads = self.programs.panel         # (the name the rest of the page and the tests use)
         self.live_btn = self.programs.live_btn
         self.live_maps = ProgMaps(link, tag="seqsm")                  # the program names (slot order)
+        self.load_program = None        # duncehat.py: load_program(name) = LOAD it on the MPC (card.py)
         self.set_live = None            # duncehat.py: SEQ + TRACK's LIVE EDIT switch (one switch for the whole app)
         self.seq_now = lambda: None     # duncehat.py: the sequence SEQ + TRACK read last (which tracks use what)
         self._picked = False            # the user clicked a row (no more automatic picks, except after a bounce)
@@ -765,7 +777,10 @@ class SamplePage(QWidget):
         self._chop_t = QTimer(self, singleShot=True, interval=150)
         self._chop_t.timeout.connect(self.do_chop)
         self.mode.idClicked.connect(lambda _id: self._auto_chop())
-        self.sens.valueChanged.connect(lambda _v: self._auto_chop(self.m_hits))
+        self.sens.valueChanged.connect(lambda _v: self._auto_chop(self.m_notes if self.m_notes.isChecked()
+                                                                  else self.m_hits))     # (one slider for both)
+        self.bpm_alt.clicked.connect(self._other_bpm)
+        self.bpm.valueChanged.connect(lambda _v: self._show_other_bpm())
         self.n_slices.valueChanged.connect(lambda _v: self._auto_chop(self.m_equal))
         self.bpm.valueChanged.connect(lambda _v: self._auto_chop(self.m_beat))
         self.per_beat.currentIndexChanged.connect(lambda _i: self._auto_chop(self.m_beat))
@@ -879,7 +894,9 @@ class SamplePage(QWidget):
             L = self.prog_list
             L.blockSignals(True)
             L.clear()
-            first = QListWidgetItem(f"✎  New: {draft}  (not on the MPC yet)" if draft else "+  New from WAV…")
+            there = draft.upper() in {n.strip().upper() for _i, n in progs}      # bounced and loaded meanwhile
+            first = QListWidgetItem("+  New from WAV…" if not draft else f"✎  {draft}  (chop, is on the MPC)" if there
+                                    else f"✎  New: {draft}  (not on the MPC yet)")
             first.setData(Qt.UserRole, "new")
             first.setToolTip("Chop a WAV into a new program and bounce it to the MPC")
             L.addItem(first)
@@ -918,6 +935,13 @@ class SamplePage(QWidget):
                     L.setCurrentRow(r)
                     L.blockSignals(False)
                 return
+
+    def programs_changed(self):
+        """A program was loaded from the app: read the list now instead of at the next tick."""
+        if not self.live_maps.busy and self.link.connected:
+            self.link.peek(PR.PROG_IDX, 2, "seqsi:idx")
+            self.live_maps.reset()
+            self.live_maps.scan()
 
     def _rescan(self):
         """Read the program names again (quietly: not while playing / recording, not while a scan runs)."""
@@ -1015,16 +1039,23 @@ class SamplePage(QWidget):
         self.stereo_cb.setEnabled(ch == "stereo")
         self.file_l.setText(f"{name}   ·   {sec:.3f} s   ·   {ch}" + (f"   ·   {', '.join(notes)}" if notes else ""))
         self.file_l.setStyleSheet(f"color: {C['text']};")
-        bpm, bars = K.bpm_guess(len(data), W.MPC_RATE)
+        hits, notes_ = len(K.transients(data, W.MPC_RATE)), None
+        if hits < 4:                                 # no drums: count the notes instead
+            notes_ = len(K.notes(data, W.MPC_RATE))
+        self._bpm_fits = K.bpm_fits(len(data), W.MPC_RATE)
+        bpm, bars = K.bpm_guess(len(data), W.MPC_RATE, notes_ or hits)
         if bpm:
             self._quiet = True                       # our own guess: don't switch to Beat grid for it
             self.bpm.setValue(bpm)
             self._quiet = False
             self.bpm.setToolTip(f"Guess: a loop of {bars} bar{'s' if bars > 1 else ''} at {bpm} BPM")
+        self._show_other_bpm()
         safe = name.replace(" ", "_")                # spaces work on the MPC itself, but file names stay safer without
         self.prog_name.setText(G.clean_name(safe, 10) or "PROG")
         self.prefix.setText(G.clean_name(safe, 7).rstrip("_") or "SMP")
         self.do_chop()
+        if notes_ and notes_ >= 4 and self.m_hits.isChecked():
+            self.message.emit(f"Hits finds almost nothing here: a bass line or melody? Notes would cut it in {notes_}")
 
     # ---- cuts
     def _auto_chop(self, radio=None):
@@ -1035,12 +1066,34 @@ class SamplePage(QWidget):
             radio.setChecked(True)
         self._chop_t.start()                         # (re)start: the last change in 150 ms wins
 
+    # ---- two tempos can fit one loop (3 s = 1 bar at 80 or 2 bars at 160): the box has our guess, the button the other
+    _bpm_fits = ()
+
+    def _show_other_bpm(self):
+        """The button next to the BPM box: the tempo that fits as well, only while the box shows one of the two."""
+        now = round(self.bpm.value(), 1)
+        other = next((f for f in self._bpm_fits if f[0] != now), None)
+        ok = other is not None and any(f[0] == now for f in self._bpm_fits)
+        self.bpm_alt.setVisible(ok)
+        if ok:
+            self.bpm_alt.setText(f"or {other[0]:g}")
+            self.bpm_alt.setToolTip(f"The same loop counted as {other[1]} bar{'s' if other[1] > 1 else ''} at "
+                                    f"{other[0]:g} BPM: click if that's the right one")
+
+    def _other_bpm(self):
+        now = round(self.bpm.value(), 1)
+        other = next((f for f in self._bpm_fits if f[0] != now), None)
+        if other:
+            self.bpm.setValue(other[0])                  # (like typing it: picks Beat grid and chops)
+
     def do_chop(self):
         if self.data is None:
             return
         m = self.mode.checkedId()
         if m == 0:
             starts = K.transients(self.data, W.MPC_RATE, self.sens.value())
+        elif m == 3:
+            starts = K.notes(self.data, W.MPC_RATE, self.sens.value())
         elif m == 1:
             starts = K.equal(len(self.data), self.n_slices.value())
         else:
@@ -1255,6 +1308,8 @@ class SamplePage(QWidget):
                         f"Load: Program → folder {name} → {name}.PGM → DO IT (With sample)")
                 self.logged.emit(f"Bounce {name}: {n} samples + program to the card")
                 self._bounce_end(text)
+                if self.after_cb.isChecked() and self.load_program:
+                    QTimer.singleShot(400, lambda: self.load_program(name))     # (the LOAD page is back first)
             else:
                 self._bounce_end("Bounce: the files are on the card, but the MPC doesn't have it back yet: close "
                                  "anything that has the drive open and click Card → MPC")
