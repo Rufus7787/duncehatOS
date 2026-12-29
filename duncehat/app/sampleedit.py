@@ -367,6 +367,28 @@ def write_folder(root, name, files):
     return folder
 
 
+class _WriteJob(QObject):
+    """Bounce, the part that writes to the card. Runs in a thread (no Qt widgets here, only signals): a whole song =
+    6 MB over the MPC's slow USB froze the window for half a minute on the main thread (HW 29 Dec)."""
+    progress = Signal(str)
+    finished = Signal(str)                             # "" = written, else what went wrong
+
+    def __init__(self, root, name, files):
+        super().__init__()
+        self.root, self.name, self.files = root, name, files
+
+    def run(self):
+        err = ""
+        try:
+            for k, (fn, data) in enumerate(self.files, 1):
+                self.progress.emit(f"Bounce: writing to the card, {k} / {len(self.files)}  {fn}  "
+                                   f"({len(data) / 1048576:.1f} MB)…")
+                write_folder(self.root, self.name, [(fn, data)])
+        except Exception as e:                         # (never let the thread die silently)
+            err = str(e) or type(e).__name__
+        self.finished.emit(err)
+
+
 class _FetchJob(QObject):
     """'Get WAVs from card', the part that touches the card: find the WAVs (a few folder levels deep), copy the ones
     wanted that changed since the last copy (index.json: card path, size, mtime). Runs in a thread: no Qt widgets
@@ -1426,9 +1448,17 @@ class SamplePage(QWidget):
             self.message.emit("Bounce: not replaced. Giving the card back to the MPC…")
             self.usb.click("mpc")
             return
-        try:
-            write_folder(root, name, self._bfiles)
-        except OSError as err:
+        self._bstep = "write"
+        self._bjob = _WriteJob(root, name, self._bfiles)
+        self._bjob.progress.connect(self.message)
+        self._bjob.finished.connect(self._card_written)
+        threading.Thread(target=self._bjob.run, daemon=True, name="card-write").start()
+
+    def _card_written(self, err):
+        """Back on the main thread: the card goes back to the MPC, also after a failed write."""
+        self._bjob = None
+        root = self._card_root() or ""
+        if err:
             self._bstep = "tompc"
             self._bnote = f"Bounce: writing to the card failed ({err}). Card is back on the MPC; files in {bounce_dir()}"
             self.message.emit(f"Bounce: writing to the card failed ({err}). Giving the card back…")

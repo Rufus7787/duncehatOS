@@ -35,6 +35,8 @@ HEAD_LEN = 0x24                  # header bytes we use (size ... tempo): 2 PEEKs
 TRACK_SIZE, TRACKS = 0x30, 48
 EV_SIZE, END = 16, 0x7FFFFFFF
 TYPE_NOTE = 0x90
+TYPE_EFFECT_SET = 0x82            # "ES" in STEP EDIT: the MPC switches to effect set <byte +6, 1..20> while playing
+EFFECT_SETS = 20                  # (type + value byte read back on HW 2026-12-29 from an event the MPC inserted itself)
 MUTE_BIT = 0x80
 SOLO_BIT = 0x40                  # +0x29 bit 6: in the MPC's solo selection (TRACK MUTE page, SOLO mode)
 SOLO_CNT_OFF, MUTE_CNT_OFF = 0x1E, 0x1F   # header u8s: how many tracks have the solo / mute bit (the OS keeps them)
@@ -254,6 +256,14 @@ def event_bytes(tick, track, note, vel, length, level=0):
     writes them (its notes play fine on the real MPC)."""
     return struct.pack(EVENT_FMT, tick, track, TYPE_NOTE, note, max(1, min(127, vel)), max(1, min(0xFFFF, length)),
                        0, level & 0xFF, bytes([(level >> 8) & 0xFF, 0, 0, 0]))
+
+
+def effect_set_bytes(tick, track, set_no):
+    """A 16-byte Effect Set event, like STEP EDIT > Inst > Effect Set makes one (every other byte 0). A number outside
+    1..20 is refused: the MPC doesn't check it when it plays the event."""
+    if not 1 <= set_no <= EFFECT_SETS:
+        raise ValueError(f"effect set {set_no}: must be 1..{EFFECT_SETS}")
+    return struct.pack("<IBBB9x", tick, track, TYPE_EFFECT_SET, set_no)
 
 
 # ------------------------------------------------------------------ talking to the MPC

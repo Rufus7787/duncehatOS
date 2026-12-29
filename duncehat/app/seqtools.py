@@ -243,41 +243,74 @@ def plan_fill(live, track, pad, first, last, step, vel, length, note_for):
 
 # ------------------------------------------------------------------ 5b. import a MIDI file
 def read_midi(path, ppq=96):
-    """A Standard MIDI File -> list of hits (tick at the MPC's 96 PPQ, MIDI note, velocity, length in ticks), sorted.
-    All tracks and channels are merged (it is meant for one drum part). Tempo and length are left to the sequence.
-    A note-on without a note-off gets 1/16."""
+    """A Standard MIDI File -> list of hits (tick at the MPC's 96 PPQ, MIDI note, velocity, length in ticks, pitch in
+    semitones), sorted. All tracks and channels are merged (it is meant for one drum part). Tempo and length are left
+    to the sequence. A note-on without a note-off gets 1/16.
+    Pitch = the channel's pitch bend at the note-on, but ONLY after the file set a bend range on that channel (RPN 0:
+    CC101 = 0, CC100 = 0, CC6 = semitones). Without a range the bend is ignored (pitch 0), as before."""
     import mido
     mf = mido.MidiFile(path)
     k = ppq / mf.ticks_per_beat
     hits, open_ = [], {}
     for track in mf.tracks:
-        t = 0
+        t, rpn, rng, bend = 0, {}, {}, {}                # per channel: chosen RPN, bend range, bend now (-1..+1)
         for msg in track:
             t += msg.time
-            if msg.type == "note_on" and msg.velocity > 0:
-                open_.setdefault(msg.note, []).append((t, msg.velocity))
+            if msg.type == "control_change":
+                if msg.control in (100, 101):
+                    rpn.setdefault(msg.channel, {})[msg.control] = msg.value
+                elif msg.control == 6 and rpn.get(msg.channel) == {100: 0, 101: 0}:
+                    rng[msg.channel] = msg.value
+            elif msg.type == "pitchwheel":
+                bend[msg.channel] = msg.pitch / 8192
+            elif msg.type == "note_on" and msg.velocity > 0:
+                semis = round(rng.get(msg.channel, 0) * bend.get(msg.channel, 0), 1)    # the MPC's step = 0.1
+                open_.setdefault(msg.note, []).append((t, msg.velocity, semis))
             elif msg.type in ("note_off", "note_on") and open_.get(msg.note):
-                t0, vel = open_[msg.note].pop(0)
-                hits.append((int(round(t0 * k)), msg.note, vel, max(1, int(round((t - t0) * k)))))
+                t0, vel, semis = open_[msg.note].pop(0)
+                hits.append((int(round(t0 * k)), msg.note, vel, max(1, int(round((t - t0) * k))), semis))
     for note, left in open_.items():
-        hits += [(int(round(t0 * k)), note, vel, ppq // 4) for t0, vel in left]
+        hits += [(int(round(t0 * k)), note, vel, ppq // 4, semis) for t0, vel, semis in left]
     return sorted(hits)
 
 
-def plan_import(live, track, hits, name="MIDI file"):
+def read_effect_sets(path, ppq=96):
+    """The markers "Effect set N" of a MIDI file -> [(tick, N)], sorted: they become Effect Set events on import."""
+    import mido
+    mf = mido.MidiFile(path)
+    k, out = ppq / mf.ticks_per_beat, []
+    for track in mf.tracks:
+        t = 0
+        for msg in track:
+            t += msg.time
+            if msg.type == "marker":
+                word, _, num = msg.text.strip().rpartition(" ")
+                if word.lower() == "effect set" and num.isdigit():
+                    out.append((int(round(t * k)), int(num)))
+    return sorted(out)
+
+
+def plan_import(live, track, hits, name="MIDI file", sets=()):
     """Add these hits (from read_midi) to track `track` in ONE NOTE_ADD job (MPC stopped). The MIDI notes are written
     as they are: the track's program maps them onto its pads, like the MPC's own LOAD of a .MID. Hits past the end of
-    the sequence are left out, so are exact copies of a note already there (same tick + note on this track)."""
+    the sequence are left out, so are exact copies of a note already there (same tick + note on this track).
+    A hit's pitch goes into the note's own tune (like the piano roll), kept within what the MPC can play now: +-12,
+    or +-36 with the OCTNOTES add-on.
+    sets = [(tick, effect set 1..20)]: Effect Set events on this track. They can't be undone from the app (undo finds
+    notes only): delete them in STEP EDIT on the MPC."""
     seq = live.seq
     if not seq:
         return "No sequence read yet"
     if track not in seq["tracks"]:
         return f"Track {track:02d} has no notes yet: pick it in the track list first (the app reads its program)"
-    if not hits:
+    if not hits and not sets:
         return f"{name}: no notes in it"
+    bad = [n for _t, n in sets if not 1 <= n <= S.EFFECT_SETS]
+    if bad:
+        return f"{name}: effect set {bad[0]} doesn't exist (1..{S.EFFECT_SETS}): nothing written"
     taken = {(n["tick"], n["note"]) for n in seq["notes"] if n["track"] == track}
     ops, past, dup = [], 0, 0
-    for tick, note, vel, length in hits:
+    for tick, note, vel, length, semis in hits:
         if tick >= live.length:
             past += 1
             continue
@@ -286,10 +319,16 @@ def plan_import(live, track, hits, name="MIDI file"):
             continue
         taken.add((tick, note))
         ops.append({"op": "add", "tick": tick, "track": track, "note": note, "vel": clamp(vel, VEL_MIN, VEL_MAX),
-                    "len": max(1, min(length, LEN_MAX, live.length - tick)), "level": 0})
+                    "len": max(1, min(length, LEN_MAX, live.length - tick)),
+                    "level": S.tune_byte(clamp(semis, S.tune_min(), S.tune_max()))})
+    notes = len(ops)
+    ops += [{"op": "add", "tick": t, "track": track, "raw": S.effect_set_bytes(t, track, n)}
+            for t, n in sets if t < live.length]
     if not ops:
         return f"{name}: nothing to add ({past} past the end, {dup} already there)"
-    label = f"Import {name} · Track {track:02d} · {plural(len(ops), 'note')}"
+    label = f"Import {name} · Track {track:02d} · {plural(notes, 'note')}"
+    if len(ops) > notes:
+        label += f" + {plural(len(ops) - notes, 'Effect Set event')}"
     return _plan("struct", label, [], ops=ops, track=track, skipped=past + dup)
 
 

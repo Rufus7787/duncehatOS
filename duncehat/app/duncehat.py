@@ -926,6 +926,8 @@ def main():
     bind_settings(win)
     skins.build(skin, win)                        # a skin's own pages / layout, on top of the normal window
     win.show()
+    if "--wav" in sys.argv[:-1]:                  # --wav FILE: open it in SAMPLE + PROG (Open WAV… without the dialog)
+        win.samplepage.load(sys.argv[sys.argv.index("--wav") + 1])
     port = debug_port_from_argv(sys.argv)
     if port:                                      # off unless asked: lets duncehat_mcp.py drive the app
         win.debug_server = DebugServer(win, port)

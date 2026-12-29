@@ -1433,6 +1433,13 @@ class LiveSeq(QObject):
         for m in seq["notes"]:
             if m["idx"] >= j:
                 m["idx"] += 1
+        typ = op["raw"][5] if op.get("raw") else S.TYPE_NOTE
+        if typ != S.TYPE_NOTE:                         # an Effect Set event: counted like the other non-note events,
+            seq["skipped"] = seq.get("skipped", 0) + 1  # never drawn or edited as a note
+            seq["types"][typ] = seq["types"].get(typ, 0) + 1
+            op["n"] = None
+            self._resized(S.EV_SIZE)
+            return
         op["n"] = {"tick": op["tick"], "track": op["track"], "note": op["note"], "vel": op["vel"], "len": op["len"],
                    "level": op.get("level", 0), "idx": j}
         seq["notes"].append(op["n"])
@@ -4625,11 +4632,11 @@ class SeqTrackPage(QWidget):
     def import_midi_file(self, num, path):
         import seqtools as T                     # here, not at the top: seqtools imports from this file
         try:
-            hits = T.read_midi(path)
+            hits, sets = T.read_midi(path), T.read_effect_sets(path)
         except Exception as err:                 # a broken / non-MIDI file: say so, write nothing
             self.message.emit(f"Can't read {os.path.basename(path)}: {err}")
             return
-        T.run(self, T.plan_import(self.live, num, hits, os.path.basename(path)))
+        T.run(self, T.plan_import(self.live, num, hits, os.path.basename(path), sets))
 
     def _program_menu(self, sub, t):
         """The MPC's programs (from ProgMaps' name scan) + OFF; the track's current one is ticked."""

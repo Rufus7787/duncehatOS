@@ -353,6 +353,44 @@ p = tool("import MIDI (480 PPQ -> 96)", lambda: T.plan_import(live, 2, hits_, "B
                             == [(2, 12 * (k + 1), 30 + k * 4) for k in range(20)]) or 1 / 0,
          "Import BRK.MID · Track 02 · 20 notes")
 assert p["skipped"] == 2
+# pitch: bend range 48 set on channel 0 -> bends become the notes' tune; channel 1 bends without a range -> ignored
+mf = mido.MidiFile(ticks_per_beat=96)
+mt = mido.MidiTrack()
+mf.tracks.append(mt)
+for c_, v_ in ((101, 0), (100, 0), (6, 48)):
+    mt.append(mido.Message("control_change", control=c_, value=v_))
+want_st = [0, -3, -7.5, 5, -12]
+for st_ in want_st:
+    mt.append(mido.Message("pitchwheel", pitch=int(round(st_ / 48 * 8192))))
+    mt.append(mido.Message("note_on", note=note_for(2, 1), velocity=90))
+    mt.append(mido.Message("note_off", note=note_for(2, 1), velocity=0, time=6))
+mt.append(mido.Message("pitchwheel", channel=1, pitch=4000))
+mt.append(mido.Message("note_on", channel=1, note=note_for(2, 1), velocity=90))
+mt.append(mido.Message("note_off", channel=1, note=note_for(2, 1), velocity=0, time=6))
+bend_path = os.path.join(os.path.dirname(mid_path), "BEND.MID")
+mf.save(bend_path)
+bent_ = T.read_midi(bend_path)
+assert [h[4] for h in bent_] == want_st + [0], bent_
+pl_ = T.plan_import(live, 2, [(h[0] + 3,) + h[1:] for h in bent_], "BEND.MID")
+assert isinstance(pl_, dict) and [S.tune_of(o["level"]) for o in pl_["ops"]] == want_st + [0], pl_
+print("ok  import MIDI: pitch bend with a range = the note's tune, without one = ignored")
+# Effect Set events: markers "Effect set N" -> type 0x82 events with the set number, no notes in the app's list
+mf = mido.MidiFile(ticks_per_beat=96)
+mt = mido.MidiTrack()
+mf.tracks.append(mt)
+for dt_, text_ in ((0, "Effect set 3"), (90, "Effect set 20"), (6, "verse")):
+    mt.append(mido.MetaMessage("marker", text=text_, time=dt_))
+sets_path = os.path.join(os.path.dirname(mid_path), "SETS.MID")
+mf.save(sets_path)
+sets_ = T.read_effect_sets(sets_path)
+assert sets_ == [(0, 3), (90, 20)] and T.read_midi(sets_path) == [], sets_
+pl_ = T.plan_import(live, 2, [], "SETS.MID", sets_)
+assert [o["raw"].hex() for o in pl_["ops"]] == ["000000000282" + "03" + "00" * 9, "5a0000000282" + "14" + "00" * 9], pl_
+assert "2 Effect Set events" in pl_["label"], pl_["label"]
+assert "doesn't exist" in T.plan_import(live, 2, [], "SETS.MID", [(0, 37)])
+ref_ = [S.effect_set_bytes(5, 32, 7).hex()]
+assert ref_ == ["050000002082" + "07" + "00" * 9], ref_
+print("ok  import MIDI: markers 'Effect set N' = Effect Set events (0x82, 1..20 only)")
 refused("import onto a track without notes", lambda: T.plan_import(live, 40, hits_, "BRK.MID"), "no notes yet")
 refused("import an empty file", lambda: T.plan_import(live, 2, [], "EMPTY.MID"), "no notes in it")
 

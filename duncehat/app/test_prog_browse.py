@@ -150,6 +150,35 @@ assert live.write("attack", 0, old)
 wait(lambda: mpc.prog[attack0] == old and live._w is None, 10, "attack back")
 print(f"ok  3. back to Demo_Kit (A01 = '{mine_a01}'): attack 33 written into the MPC and back to {old}")
 
+# ---- 3b. right-click a setting > "on all 48 pads": every pad of the MPC's own program, one HISTORY row, other
+#      programs untouched; it stops when another program is selected on the MPC
+fx = [PE.PROG_BASE - P.PROG_BASE + PE.HEAD + p * PE.PAD_SIZE + 0x92 for p in range(48)] if hasattr(P, "PROG_BASE") \
+    else [attack0 - 0x66 + p * PE.PAD_SIZE + 0x92 for p in range(48)]
+rows_, said = [], []
+live.logged.connect(rows_.append)
+live.message.connect(said.append)
+before = bytes(mpc.prog)
+assert live.write_all("fxsend", 0, 2) and not live.write_all("fxsend", 0, 1), "second one refused while busy"
+wait(lambda: live._w is None and not live._queue, 30, "48 pads written")
+assert [mpc.prog[a] for a in fx] == [2] * 48, [mpc.prog[a] for a in fx]
+changed = [i for i in range(len(before)) if before[i] != mpc.prog[i]]
+assert set(changed) <= set(fx), "only the Eff send bytes changed"
+assert rows_ == ["Eff send → FX2 on all 48 pads"], rows_
+assert live.write_all("fxsend", 0, 0)
+wait(lambda: live._bulk and live._bulk["ok"] >= 3, 20, "a few pads done")
+mpc_prog0 = live.prog
+live._w and live._bulk_stop("test")
+wait(lambda: live._w is None and not live._queue, 10, "stopped")
+assert "of 48 pads (stopped" in rows_[-1], rows_
+assert live.write_all("fxsend", 0, 0)
+wait(lambda: live._w is None and not live._queue, 30, "all off again")
+assert bytes(mpc.prog) == before, "everything back"
+pads._all_menu("fxsend", pads.ctrl["fxsend"], pads.ctrl["fxsend"].rect().center())
+menu_ = app.activePopupWidget()
+assert menu_ and "Eff send: Off on all 48 pads" in menu_.actions()[0].text(), menu_ and menu_.actions()[0].text()
+menu_.close()
+print("ok  3b. Eff send on all 48 pads: 48 bytes changed, one HISTORY row, stops half way and says so, menu item")
+
 # ---- 5. a program loaded on the MPC later (a LOAD or a bounce) shows up by itself
 mpc.add_program("New_Kit", P.DEFAULT_NOTES)
 wait(lambda: any("New_Kit" in t for t in rows()), 15, "New_Kit in the list without reopening the page")

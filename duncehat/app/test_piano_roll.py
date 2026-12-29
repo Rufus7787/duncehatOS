@@ -184,9 +184,11 @@ n0 = len(live.seq["notes"])
 grid.scroll_y = grid.y_of_tune(PAD, 20) - RULER_H + grid.scroll_y - 40        # bring +20 into view
 grid._clamp()
 grid.update()
+n_msgs = len(msgs)
 QTest.mouseDClick(grid, Qt.LeftButton, Qt.NoModifier, QPoint(x, key_y(20)))
 settle(0.4)
-assert len(live.seq["notes"]) == n0 and "±12" in msgs[-1], msgs[-1]
+said = msgs[n_msgs:]                 # all of them: "MPC is on track 01 now" can land after the refusal
+assert len(live.seq["notes"]) == n0 and any("±12" in m for m in said), said
 grid.scroll_y = grid.y_of_tune(PAD, 3) - RULER_H + grid.scroll_y - 100
 grid._clamp()
 grid.update()

@@ -22,7 +22,7 @@ import struct
 import time
 
 from PySide6.QtCore import Qt, QObject, QTimer, Signal
-from PySide6.QtWidgets import (QWidget, QGridLayout, QHBoxLayout, QVBoxLayout, QLabel, QPushButton, QSlider,
+from PySide6.QtWidgets import (QWidget, QMenu, QGridLayout, QHBoxLayout, QVBoxLayout, QLabel, QPushButton, QSlider,
                                QDoubleSpinBox, QButtonGroup, QComboBox)
 
 from theme import C
@@ -296,6 +296,30 @@ class ProgLive(QObject):
         L.peek(PROG_IDX, 2, f"{self.tag}:w_idx")
         return True
 
+    def write_all(self, name, layer, value):
+        """The same setting on all 48 pads of the MPC's program (one after the other, each one read back). One
+        HISTORY row for all of them. Refused like write(), and while another write is still running."""
+        if self._w or self._queue:
+            self.message.emit("Busy with the last pad setting: try again in a moment")
+            return False
+        pad0, n = self.pad, FIELDS[name][5]
+        if not self.write(name, layer, value):               # the pad you're on goes first, with write()'s checks
+            return False
+        self._bulk = {"left": PADS, "ok": 0, "text": f"{n} → {fmt_value(name, value)}"}
+        self._w["bulk"] = True
+        for p in range(PADS):
+            if p != pad0:
+                self._queue[(name, layer, p)] = {**self._w, "pad": p,
+                                                 "addr": self.pad_addr(p) + field_offset(name, layer)}
+        return True
+
+    def _bulk_stop(self, why):
+        """A 48-pad job broke off: forget the rest and say how far it got."""
+        b, self._bulk = getattr(self, "_bulk", None), None
+        if b:
+            self._queue.clear()
+            self.logged.emit(f"{b['text']} on {b['ok']} of {PADS} pads (stopped: {why})")
+
     def _write_step(self, what, d):
         w = self._w
         if not w:
@@ -303,12 +327,14 @@ class ProgLive(QObject):
         L = self.link
         if d.get("timeout"):
             self._w = None
+            self._bulk_stop("the MPC didn't answer")
             self.message.emit("The MPC didn't answer: setting not changed (check on the MPC)")
             return
         b = bytes(d.get("bytes") or [])
         if what == "w_idx":
             if len(b) < 2 or struct.unpack("<H", b[:2])[0] != w["prog"]:
                 self._w = None
+                self._bulk_stop("another program was selected on the MPC")
                 self._queue.clear()
                 self.message.emit("Another program is selected on the MPC now: nothing changed, reading it again")
                 self.prog = None
@@ -331,9 +357,18 @@ class ProgLive(QObject):
                         rec[w["name"]] = w["value"]
                     self.raw = None
                 label = FIELDS[w["name"]][5] + (f" (layer {w['layer'] + 1})" if FIELDS[w["name"]][0] == "layer" else "")
-                self.logged.emit(f"{pad_label(w['pad'])} {label} → {fmt_value(w['name'], w['value'])}")
+                if not w.get("bulk"):
+                    self.logged.emit(f"{pad_label(w['pad'])} {label} → {fmt_value(w['name'], w['value'])}")
             else:
                 self.message.emit(f"The MPC did not keep the change (read back {b.hex()})")
+            blk = getattr(self, "_bulk", None)
+            if blk and w.get("bulk"):
+                blk["left"] -= 1
+                blk["ok"] += ok
+                if not blk["left"]:
+                    self._bulk = None
+                    self.logged.emit(f"{blk['text']} on " + (f"all {PADS} pads" if blk["ok"] == PADS
+                                                            else f"{blk['ok']} of {PADS} pads"))
             if self._queue:
                 key = next(iter(self._queue))
                 self._w = self._queue.pop(key)
@@ -506,6 +541,10 @@ class PadPanel(QWidget):
         if not grid:
             root.addStretch(1)                    # (under the title: packed at the top, not spread over a tall window)
 
+        for name, w in self.ctrl.items():        # right-click a setting: the same value on every pad
+            w.setContextMenuPolicy(Qt.CustomContextMenu)
+            w.customContextMenuRequested.connect(lambda pos, n=name, w=w: self._all_menu(n, w, pos))
+
         L = self.live
         L.loaded.connect(self._loaded)
         L.names.connect(self._names)
@@ -622,6 +661,19 @@ class PadPanel(QWidget):
             return
         self.pending[name] = value
         self.debounce.start()
+
+    def _all_menu(self, name, w, pos):
+        rec = self.live.rec
+        if rec is None:
+            return
+        v = rec["layers"][self.layer][name] if FIELDS[name][0] == "layer" else rec[name]
+        m = QMenu(self)
+        m.setAttribute(Qt.WA_DeleteOnClose)
+        at = f" (layer {self.layer + 1})" if FIELDS[name][0] == "layer" else ""
+        a = m.addAction(f"{FIELDS[name][5]}{at}: {fmt_value(name, v)} on all {PADS} pads")
+        a.setEnabled(w.isEnabled())
+        a.triggered.connect(lambda: self.live.write_all(name, self.layer, v))
+        m.popup(w.mapToGlobal(pos))
 
     def _flush(self):
         todo, self.pending = self.pending, {}
