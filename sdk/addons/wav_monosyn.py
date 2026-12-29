@@ -604,7 +604,7 @@ EV_MIDIOFF = 0x8003                                           # event queue only
 SEQ_STATE = 0x8847CB90                                        # the OS's sequencer state: 1 / 2 = playing / recording
 STOPPED = pg.alloc_slot(default=1)
 assert APPSIG == PRM[0] + 32 and APPQ[0] == APPSIG + 8
-assert (PRM[0] - LOAD_SCRATCH, APPSIG - LOAD_SCRATCH, APPQ[0] - LOAD_SCRATCH) == (0x44, 0x64, 0x6C), "duncehat/app/synth.py uses these offsets"
+assert (PRM[0] - LOAD_SCRATCH, APPSIG - LOAD_SCRATCH, APPQ[0] - LOAD_SCRATCH) == (0x44, 0x64, 0x6C), "duncehat500: app/synth.py uses these offsets"
 CPOOL = LOAD_SCRATCH + 0x800
 _cp = [CPOOL]
 def cs(n=None):
@@ -1462,7 +1462,7 @@ def _test(out, firmware):
         return any(got[i:i + len(exp)] == exp for i in range(0, len(got) - len(exp) + 1, 32))
 
     A = lambda n: os.path.join(root, 'docs', 'addons', n)
-    build = os.path.join(root, 'duncehat', 'build')
+    build = os.path.join(root, 'build')
     mine = [p for p in (os.path.join(build, n) for n in ('OCTNOTES.WAV', 'MIDISCR.WAV', 'LEVEL48.WAV')) if os.path.exists(p)]
     for title, limit in (("emulator base", None), ("other base (like a real MPC)", 0x88F00000 + RSV - 0x90000)):
         print("---", title)
@@ -1547,7 +1547,8 @@ def _test(out, firmware):
     print("VALIDATED: Mono Synth (duncehat build)")
 
 if __name__ == '__main__':
-    out_ = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'duncehat', 'build', 'MONOSYN.WAV')
+    out_ = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'build', 'MONOSYN.WAV')
+    os.makedirs(os.path.dirname(out_), exist_ok=True)
     pg.build_wav(out_)
     run_test(); run_fuzz(400)
     FW_ = os.environ.get('OPEN500_FIRMWARE')

@@ -1,0 +1,7 @@
+- 2026-12-18 23:51 **after play**: KEPT · 26 notes, 1 with spare bytes (ticks 0)
+- 2026-12-19 00:07 **after set**: KEPT · 26 notes, 1 with spare bytes (ticks 0)
+- 2026-12-19 00:08 **after play**: KEPT · 26 notes, 1 with spare bytes (ticks 0)
+- 2026-12-19 00:10 **SAVE+LOAD**: KEPT · 26 notes, 1 with spare bytes (ticks 0)
+- 2026-12-19 00:13 **copy events**: KEPT · 26 notes, 1 with spare bytes (ticks 0)
+- 2026-12-19 00:13 **overdub**: KEPT · 31 notes, 1 with spare bytes (ticks 0)
+- 2026-12-19 00:20 **copy events 3**: KEPT · 33 notes, 2 with spare bytes (ticks 0, 192)

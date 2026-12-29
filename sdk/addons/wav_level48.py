@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""48 LEVELS (duncehatOS add-on) -> duncehat/build/LEVEL48.WAV
+"""48 LEVELS (duncehatOS add-on) -> build/LEVEL48.WAV
 
 12 LEVELS, but over all four pad banks: A01..D12 = 48 levels of the assigned pad.
     Velo: velocity = 127 * (k+1) / 48,  k = bank * 12 + pad = 0..47  (A01 = 2 ... D12 = 127; stock: 12 steps per bank)
@@ -1433,7 +1433,8 @@ def _test(out):
 
 if __name__ == '__main__':
     here = os.path.dirname(os.path.abspath(__file__))
-    out = os.path.join(here, '..', '..', 'duncehat', 'build', 'LEVEL48.WAV')
+    out = os.path.join(here, '..', '..', 'build', 'LEVEL48.WAV')
+    os.makedirs(os.path.dirname(out), exist_ok=True)
     pg.build_wav(out)
     print("blob: %d bytes, T48=+%#x" % (len(BLOB) * 2, T_OFF))
     _test(out)

@@ -4,7 +4,7 @@ ms_mask.py - EMULATOR ONLY (no MPC): how long does MIDI Screen block interrupts 
 Crackle hunt 2026-12-13: on the MPC a 32-byte PEEK reply (70 B) crackled, everything up to ~56 B didn't. In the emulator
 that was the longest blocked stretch: 575 instructions vs <= 463. MIDI Screen v12 copies in pieces: <= 168.
 
-    set OPEN500_FIRMWARE=C:\git\duncehat_os\firmware\open500\MPC500.bin
+    set OPEN500_FIRMWARE=C:\git\duncehatOS\firmware\open500\MPC500.bin
     python ms_mask.py
 
 Builds sdk/MIDISCR.WAV from sdk/addons/wav_midiscreen.py and measures, per situation, the longest stretch with
@@ -12,8 +12,8 @@ SR.IMASK = 15. (shemu ignores 'ldc rn,sr', so SR is tracked here; 'stc sr' retur
 """
 import os, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "..", "..", "sdk", "addons"))
-sys.path.insert(0, os.path.join(HERE, "..", "..", "sdk"))
+sys.path.insert(0, os.path.join(HERE, "..", "addons"))
+sys.path.insert(0, os.path.join(HERE, ".."))
 sys.argv = [sys.argv[0]]
 import wav_midiscreen as M
 from validate import Harness

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""OCTAVE NOTES (duncehatOS add-on) -> duncehat/build/OCTNOTES.WAV
+"""OCTAVE NOTES (duncehatOS add-on) -> build/OCTNOTES.WAV
 
 Gives every sequenced note its own octave, on top of the 12 LEVELS tune it already carries:
     note event (16 B): +0x0B = tune in 10ths of a semitone (signed, -120..+120, the OS's own 12 LEVELS byte)
@@ -479,7 +479,8 @@ def _test(out):
 
 if __name__ == '__main__':
     here = os.path.dirname(os.path.abspath(__file__))
-    out = os.path.join(here, '..', '..', 'duncehat', 'build', 'OCTNOTES.WAV')
+    out = os.path.join(here, '..', '..', 'build', 'OCTNOTES.WAV')
+    os.makedirs(os.path.dirname(out), exist_ok=True)
     pg.build_wav(out)
     print("blob: %d bytes, W=+%#x S=+%#x G=+%#x" % (len(BLOB) * 2, W_OFF, S_OFF, G_OFF))
     _test(out)
